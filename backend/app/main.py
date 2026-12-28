@@ -1,9 +1,8 @@
-"""FastAPI entrypoint for Compound Compass (Alipay Off-Market ETF Workbench)."""
+"""FastAPI entrypoint for Compound Compass V2 (Alipay Off-Market ETF Desktop & Web Workbench)."""
 
 from __future__ import annotations
 
 from datetime import date, datetime
-from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Query
@@ -12,8 +11,13 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from .catalog import CATALOG_BY_CODE, NATIONAL_TEAM_ETFS, PORTFOLIO_TEMPLATES, infer_mapping_from_name
-from .db import Database, db as default_db
+from .catalog import (
+    CATALOG_BY_CODE,
+    NATIONAL_TEAM_ETFS,
+    PORTFOLIO_TEMPLATES,
+    infer_etf_market,
+)
+from .db import Database, db as default_db, get_frontend_dist_dir
 from .services.ai_copilot import PROVIDER_PRESETS, ai_service
 from .services.analytics import (
     apply_template_weights_to_holdings,
@@ -24,10 +28,9 @@ from .services.analytics import (
     compute_smart_money_radar,
     generate_dca_action_plan,
     get_alipay_trading_window,
+    has_recent_7d_buy,
 )
 from .services.market_data import MarketDataService, market_service as default_market
-
-FRONTEND_DIST = Path(__file__).resolve().parents[2] / "frontend" / "dist"
 
 
 # ----------------------------------------------------------------------
@@ -53,6 +56,20 @@ class HoldingInput(BaseModel):
     notes: str = ""
 
 
+class HoldingPatchInput(BaseModel):
+    fund_name: str | None = None
+    category: str | None = None
+    share_class: str | None = None
+    etf_code: str | None = None
+    etf_name: str | None = None
+    cost_amount: float | None = Field(default=None, ge=0)
+    current_amount: float | None = Field(default=None, ge=0)
+    target_weight: float | None = Field(default=None, ge=0, le=100)
+    stop_profit_pct: float | None = Field(default=None, ge=5, le=300)
+    notes: str | None = None
+    expected_version: int | None = None
+
+
 class TransactionInput(BaseModel):
     fund_code: str = Field(..., min_length=6, max_length=6)
     tx_date: str
@@ -73,6 +90,7 @@ class PlanConfigInput(BaseModel):
     valuation_boost_low: float = Field(default=1.4, ge=1.0, le=2.5)
     valuation_cut_high: float = Field(default=0.4, ge=0.0, le=1.0)
     stop_profit_pct: float = Field(default=25.0, ge=5.0, le=200.0)
+    max_sector_weight_pct: float = Field(default=15.0, ge=5.0, le=50.0)
 
 
 class AIConfigInput(BaseModel):
@@ -95,6 +113,48 @@ class NewsInterpretRequest(BaseModel):
 
 
 # ----------------------------------------------------------------------
+# Auto-repair legacy mis-mapped V1 holdings (e.g. "场外基金 021533" -> 510300)
+# ----------------------------------------------------------------------
+def _repair_legacy_unknown_holdings(database: Database, market: MarketDataService) -> None:
+    """One-time migration for V1 auto-fallback records; NEVER overwrites manual bindings and clears broken 510300 fallback even offline."""
+    meta = database.get_setting("app_meta", {"seeded_demo": False})
+    if meta.get("legacy_repaired_v2"):
+        return
+
+    unresolved_remain = False
+    for h in database.list_holdings():
+        if h.get("mapping_status") == "manual":
+            continue
+        name = str(h.get("fund_name", ""))
+        if name.startswith("场外基金 ") and str(h.get("etf_code", "")) in ("", "510300"):
+            resolved = market.resolve_fund_info(h["fund_code"])
+            if not resolved["fund_name"].startswith("未识别基金 "):
+                h["fund_name"] = resolved["fund_name"]
+                h["category"] = resolved["category"]
+                h["share_class"] = resolved["share_class"]
+                h["etf_code"] = resolved["etf_code"]
+                h["etf_market"] = resolved["etf_market"]
+                h["etf_name"] = resolved["etf_name"]
+                h["index_code"] = resolved["index_code"]
+                h["index_name"] = resolved["index_name"]
+                h["is_qdii"] = 1 if resolved["is_qdii"] else 0
+                h["mapping_status"] = resolved.get("mapping_status", "inferred")
+                database.upsert_holding(h)
+            else:
+                # Directory temporarily unavailable: clear erroneous 510300 fallback immediately and keep retryable
+                h["etf_code"] = ""
+                h["etf_market"] = ""
+                h["etf_name"] = "待确认关联 ETF"
+                h["mapping_status"] = "unmapped"
+                database.upsert_holding(h)
+                unresolved_remain = True
+
+    if not unresolved_remain:
+        meta["legacy_repaired_v2"] = True
+        database.set_setting("app_meta", meta)
+
+
+# ----------------------------------------------------------------------
 # Helper to assemble enriched holdings snapshot
 # ----------------------------------------------------------------------
 def build_portfolio_snapshot(
@@ -102,17 +162,22 @@ def build_portfolio_snapshot(
     market: MarketDataService,
     force_refresh_quotes: bool = False,
 ) -> dict[str, Any]:
+    _repair_legacy_unknown_holdings(database, market)
     holdings = database.list_holdings()
     meta = database.get_setting("app_meta", {"seeded_demo": False})
     if not holdings and not meta.get("seeded_demo"):
         holdings = database.seed_demo_portfolio()
 
     plan_config = database.get_setting("plan_config", {})
-    symbols = [f"{h['etf_market']}{h['etf_code']}" for h in holdings]
-    etf_codes = [h["etf_code"] for h in holdings]
+    if "max_sector_weight_pct" not in plan_config:
+        plan_config["max_sector_weight_pct"] = 15.0
+
+    mapped_holdings = [h for h in holdings if h.get("etf_code") and h.get("mapping_status") != "unmapped"]
+    symbols = [f"{h['etf_market']}{h['etf_code']}" for h in mapped_holdings if h.get("etf_market")]
+    etf_codes = [h["etf_code"] for h in mapped_holdings]
 
     quotes = market.get_realtime_etf_quotes(symbols, force_refresh=force_refresh_quotes)
-    histories = market.batch_get_etf_histories(etf_codes, days=260)
+    histories = market.batch_get_etf_histories(etf_codes, days=750)
     all_tx = database.list_transactions()
 
     tx_by_code: dict[str, list[dict[str, Any]]] = {}
@@ -124,30 +189,51 @@ def build_portfolio_snapshot(
     total_today_est = 0.0
     portfolio_cashflows: list[tuple[date, float]] = []
     enriched: list[dict[str, Any]] = []
+    quote_sources: set[str] = set()
+    latest_quote_time = ""
+    latest_hist_date = ""
+    unmapped_count = 0
 
     for h in holdings:
-        sym = f"{h['etf_market']}{h['etf_code']}".lower()
-        q = quotes.get(sym)
-        hist = histories.get(h["etf_code"], [])
-        metrics = compute_etf_metrics(hist, q, h["category"])
+        m_status = h.get("mapping_status", "confirmed")
+        if not h.get("etf_code"):
+            m_status = "unmapped"
+        if m_status == "unmapped":
+            unmapped_count += 1
+
+        sym = f"{h['etf_market']}{h['etf_code']}".lower() if (h.get("etf_market") and h.get("etf_code")) else ""
+        q = quotes.get(sym) if sym and m_status != "unmapped" else None
+        hist = histories.get(h["etf_code"], []) if h.get("etf_code") and m_status != "unmapped" else []
+        metrics = compute_etf_metrics(hist, q, h["category"], mapping_status=m_status)
+
+        if q:
+            quote_sources.add(q.get("source", "unknown"))
+            if q.get("quote_time", "") > latest_quote_time:
+                latest_quote_time = q["quote_time"]
+        h_end = metrics.get("audit", {}).get("history_end", "")
+        if h_end > latest_hist_date:
+            latest_hist_date = h_end
 
         cost = float(h["cost_amount"])
         curr = float(h["current_amount"])
         profit = curr - cost
         profit_pct = (profit / cost * 100.0) if cost > 0 else 0.0
 
-        est_pct = q["change_pct"] if q else metrics["change_pct"]
-        # Off-market ETF feeder tracks ~95% of exchange ETF
-        feeder_est_pct = round(est_pct * 0.95, 2)
-        today_est_profit = round(curr * feeder_est_pct / 100.0, 2)
+        if m_status == "unmapped":
+            feeder_est_pct = 0.0
+            today_est_profit = 0.0
+        else:
+            est_pct = q["change_pct"] if q else metrics["change_pct"]
+            feeder_est_pct = round(est_pct * 0.95, 2)
+            today_est_profit = round(curr * feeder_est_pct / 100.0, 2)
 
         total_cost += cost
         total_amount += curr
         total_today_est += today_est_profit
 
-        # Per-fund XIRR from transactions or first_buy_date fallback
+        fund_txs = tx_by_code.get(h["fund_code"], [])
         fund_cfs: list[tuple[date, float]] = []
-        for tx in tx_by_code.get(h["fund_code"], []):
+        for tx in fund_txs:
             try:
                 td = date.fromisoformat(tx["tx_date"][:10])
                 amt = float(tx["amount"])
@@ -171,8 +257,10 @@ def build_portfolio_snapshot(
         enriched.append(
             {
                 **h,
+                "mapping_status": m_status,
                 "is_qdii": bool(h["is_qdii"]),
                 "is_demo": bool(h["is_demo"]),
+                "has_7d_fee_risk": has_recent_7d_buy(fund_txs),
                 "profit": round(profit, 2),
                 "profit_pct": round(profit_pct, 2),
                 "today_est_pct": feeder_est_pct,
@@ -180,22 +268,19 @@ def build_portfolio_snapshot(
                 "xirr_pct": fund_xirr,
                 "live_quote": q,
                 "metrics": metrics,
-                "tx_count": len(tx_by_code.get(h["fund_code"], [])),
+                "tx_count": len(fund_txs),
             }
         )
 
-    # Current weight %
     for item in enriched:
         item["weight_pct"] = round(
             (item["current_amount"] / total_amount * 100.0) if total_amount > 0 else 0.0, 1
         )
 
-    # Portfolio XIRR
     if total_amount > 0:
         portfolio_cashflows.append((date.today(), total_amount))
     portfolio_xirr = calculate_xirr(portfolio_cashflows)
 
-    # Category breakdown
     cat_map: dict[str, float] = {}
     for item in enriched:
         cat_map[item["category"]] = cat_map.get(item["category"], 0.0) + item["current_amount"]
@@ -208,34 +293,38 @@ def build_portfolio_snapshot(
         for k, v in sorted(cat_map.items(), key=lambda kv: kv[1], reverse=True)
     ]
 
-    # Portfolio health score (diversity + average temperature balance + drawdown)
-    num_cats = len(cat_map)
+    ready_items = [it for it in enriched if it["metrics"]["temperature"] is not None]
+    ready_amt = sum(it["current_amount"] for it in ready_items)
     avg_temp = (
         round(
-            sum(it["metrics"]["temperature"] * it["current_amount"] for it in enriched) / total_amount,
+            sum(it["metrics"]["temperature"] * it["current_amount"] for it in ready_items) / ready_amt,
             1,
         )
-        if total_amount > 0
-        else 50.0
+        if ready_amt > 0
+        else None
     )
     weighted_dd = (
         round(
-            sum(it["metrics"]["max_drawdown_pct"] * it["current_amount"] for it in enriched) / total_amount,
+            sum(it["metrics"]["max_drawdown_pct"] * it["current_amount"] for it in ready_items) / ready_amt,
             1,
         )
-        if total_amount > 0
+        if ready_amt > 0
         else 0.0
     )
-    health_score = 55
-    health_score += min(25, num_cats * 5)
-    if 30 <= avg_temp <= 65:
-        health_score += 12
-    elif avg_temp < 30:
-        health_score += 16
-    else:
-        health_score -= 6
+
+    num_cats = len(cat_map)
+    health_score = 55 + min(25, num_cats * 5)
+    if avg_temp is not None:
+        if 30 <= avg_temp <= 65:
+            health_score += 12
+        elif avg_temp < 30:
+            health_score += 15
+        else:
+            health_score -= 6
     if any(it["category"] in ("固收债基", "黄金商品", "红利稳健") for it in enriched):
         health_score += 8
+    if unmapped_count > 0:
+        health_score -= min(15, unmapped_count * 8)
     health_score = max(20, min(98, health_score))
 
     action_plan = generate_dca_action_plan(enriched, plan_config)
@@ -244,6 +333,15 @@ def build_portfolio_snapshot(
     total_profit = round(total_amount - total_cost, 2)
     total_profit_pct = round((total_profit / total_cost * 100.0) if total_cost > 0 else 0.0, 2)
     today_est_pct = round((total_today_est / total_amount * 100.0) if total_amount > 0 else 0.0, 2)
+
+    is_live = "tencent_live" in quote_sources or "mock_live" in quote_sources
+    data_freshness = {
+        "is_live": is_live,
+        "source_label": "腾讯直连实时" if is_live else "本地离线缓存",
+        "latest_quote_time": latest_quote_time or "暂无实时报价",
+        "latest_history_date": latest_hist_date or "待同步",
+        "unmapped_count": unmapped_count,
+    }
 
     return {
         "summary": {
@@ -261,6 +359,7 @@ def build_portfolio_snapshot(
             "has_demo_data": any(it["is_demo"] for it in enriched),
             "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         },
+        "data_freshness": data_freshness,
         "trading_window": get_alipay_trading_window(),
         "category_breakdown": category_breakdown,
         "holdings": enriched,
@@ -274,7 +373,7 @@ def create_app(
     database: Database = default_db,
     market: MarketDataService = default_market,
 ) -> FastAPI:
-    app = FastAPI(title="复利罗盘 Compound Compass API", version="1.0.0")
+    app = FastAPI(title="复利罗盘 Compound Compass API", version="2.0.0")
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
@@ -285,7 +384,7 @@ def create_app(
 
     @app.get("/api/health")
     def health() -> dict[str, Any]:
-        return {"status": "ok", "time": datetime.now().isoformat()}
+        return {"status": "ok", "version": "2.0.0", "time": datetime.now().isoformat()}
 
     @app.get("/api/dashboard")
     def get_dashboard(refresh: bool = False) -> dict[str, Any]:
@@ -302,12 +401,15 @@ def create_app(
             temp = h["metrics"]["temperature"]
             alert_text = ""
             alert_tone = "neutral"
-            if etf_pct <= -1.8:
-                alert_text = f"盘中急跌 {etf_pct:.2f}%，若 14:30 后跌幅仍在可考虑顺手补仓"
+            if h["mapping_status"] == "unmapped":
+                alert_text = "尚未关联场内 ETF，请前往持仓页点编辑手动绑定对应 ETF"
+                alert_tone = "caution"
+            elif etf_pct <= -1.8:
+                alert_text = f"盘中急跌 {etf_pct:.2f}%，若 14:30 后跌幅仍在可考虑按计划分批补仓"
                 alert_tone = "opportunity"
                 alerts.append({"fund_name": h["fund_name"], "text": alert_text, "tone": alert_tone})
-            elif etf_pct >= 2.2 and temp >= 72:
-                alert_text = f"盘中大涨 {etf_pct:+.2f}% 且温度 {temp}° 偏热，切勿追高"
+            elif etf_pct >= 2.2 and temp is not None and temp >= 72:
+                alert_text = f"盘中大涨 {etf_pct:+.2f}% 且3年水温 {temp}° 偏高，切勿追高"
                 alert_tone = "risk"
                 alerts.append({"fund_name": h["fund_name"], "text": alert_text, "tone": alert_tone})
 
@@ -316,10 +418,12 @@ def create_app(
                     "fund_code": h["fund_code"],
                     "fund_name": h["fund_name"],
                     "category": h["category"],
+                    "mapping_status": h["mapping_status"],
                     "etf_code": h["etf_code"],
-                    "etf_symbol": f"{h['etf_market']}{h['etf_code']}",
+                    "etf_symbol": f"{h['etf_market']}{h['etf_code']}" if (h["etf_market"] and h["etf_code"]) else "",
                     "etf_name": h["etf_name"],
                     "is_qdii": h["is_qdii"],
+                    "has_7d_fee_risk": h["has_7d_fee_risk"],
                     "current_amount": h["current_amount"],
                     "today_est_pct": pct,
                     "today_est_profit": h["today_est_profit"],
@@ -333,6 +437,7 @@ def create_app(
             )
         return {
             "trading_window": snap["trading_window"],
+            "data_freshness": snap["data_freshness"],
             "summary": snap["summary"],
             "items": items,
             "alerts": alerts,
@@ -347,17 +452,19 @@ def create_app(
         nt_symbols = [f"{s['etf_market']}{s['etf_code']}" for s in NATIONAL_TEAM_ETFS]
         nt_codes = [s["etf_code"] for s in NATIONAL_TEAM_ETFS]
         quotes = market.get_realtime_etf_quotes(nt_symbols, force_refresh=refresh)
-        histories = market.batch_get_etf_histories(nt_codes, days=260)
+        histories = market.batch_get_etf_histories(nt_codes, days=750)
         mkt_flow = market.get_market_fund_flow(days=20)
         smart_money = compute_smart_money_radar(quotes, histories, mkt_flow)
         snap = build_portfolio_snapshot(database, market, force_refresh_quotes=False)
         return {
+            "data_freshness": snap["data_freshness"],
             "smart_money": smart_money,
             "holding_signals": [
                 {
                     "fund_code": h["fund_code"],
                     "fund_name": h["fund_name"],
                     "category": h["category"],
+                    "mapping_status": h["mapping_status"],
                     "etf_code": h["etf_code"],
                     "is_qdii": h["is_qdii"],
                     "metrics": h["metrics"],
@@ -376,24 +483,38 @@ def create_app(
 
     @app.post("/api/holdings")
     def upsert_holding(payload: HoldingInput) -> dict[str, Any]:
-        base = CATALOG_BY_CODE.get(payload.fund_code)
-        if base:
-            mapped = base.to_dict()
-        else:
-            name = payload.fund_name or market._fetch_live_fund_name(payload.fund_code)
-            mapped = infer_mapping_from_name(payload.fund_code, name)
+        code = payload.fund_code.strip()
+        resolved = market.resolve_fund_info(code)
+
+        etf_code = (payload.etf_code if payload.etf_code is not None else resolved["etf_code"]).strip()
+        etf_market = (
+            payload.etf_market.strip().lower()
+            if payload.etf_market
+            else (infer_etf_market(etf_code) if etf_code else "")
+        )
+        etf_name = (
+            payload.etf_name.strip()
+            if payload.etf_name
+            else (resolved["etf_name"] if etf_code == resolved["etf_code"] else (f"ETF {etf_code}" if etf_code else "待确认关联 ETF"))
+        )
+        mapping_status = (
+            "confirmed"
+            if (payload.etf_code and payload.etf_code.strip()) or code in CATALOG_BY_CODE
+            else resolved.get("mapping_status", "unmapped" if not etf_code else "inferred")
+        )
 
         record = {
-            "fund_code": payload.fund_code.strip(),
-            "fund_name": (payload.fund_name or mapped["fund_name"]).strip(),
-            "category": payload.category or mapped["category"],
-            "share_class": payload.share_class or mapped["share_class"],
-            "etf_code": (payload.etf_code or mapped["etf_code"]).strip(),
-            "etf_market": (payload.etf_market or mapped["etf_market"]).strip().lower(),
-            "etf_name": (payload.etf_name or mapped["etf_name"]).strip(),
-            "index_code": payload.index_code if payload.index_code is not None else mapped["index_code"],
-            "index_name": payload.index_name if payload.index_name is not None else mapped["index_name"],
-            "is_qdii": 1 if (payload.is_qdii if payload.is_qdii is not None else mapped["is_qdii"]) else 0,
+            "fund_code": code,
+            "fund_name": (payload.fund_name or resolved["fund_name"]).strip(),
+            "category": payload.category or resolved["category"],
+            "share_class": payload.share_class or resolved["share_class"],
+            "etf_code": etf_code,
+            "etf_market": etf_market,
+            "etf_name": etf_name,
+            "index_code": payload.index_code if payload.index_code is not None else resolved["index_code"],
+            "index_name": payload.index_name if payload.index_name is not None else resolved["index_name"],
+            "is_qdii": 1 if (payload.is_qdii if payload.is_qdii is not None else resolved["is_qdii"]) else 0,
+            "mapping_status": mapping_status,
             "cost_amount": round(payload.cost_amount, 2),
             "current_amount": round(payload.current_amount, 2),
             "shares": round(payload.shares, 4),
@@ -404,6 +525,47 @@ def create_app(
             "notes": payload.notes.strip(),
         }
         saved = database.upsert_holding(record)
+        return {"holding": saved}
+
+    @app.patch("/api/holdings/{fund_code}")
+    def patch_holding(fund_code: str, payload: HoldingPatchInput) -> dict[str, Any]:
+        existing = database.get_holding(fund_code)
+        if not existing:
+            raise HTTPException(status_code=404, detail="持仓不存在")
+        if payload.expected_version is not None and int(existing.get("version", 1)) != payload.expected_version:
+            raise HTTPException(
+                status_code=409,
+                detail="该持仓在编辑期间已发生交易或更新，请刷新页面后重试，避免覆盖最新金额。",
+            )
+        was_demo = bool(existing.get("is_demo", 0))
+        updates = payload.model_dump(exclude_none=True, exclude={"expected_version"})
+        for k in ("fund_name", "category", "share_class", "cost_amount", "current_amount", "target_weight", "stop_profit_pct", "notes"):
+            if k in updates:
+                existing[k] = updates[k]
+        if "etf_code" in updates:
+            ec = str(updates["etf_code"]).strip()
+            existing["etf_code"] = ec
+            existing["etf_market"] = infer_etf_market(ec) if ec else ""
+            existing["mapping_status"] = "manual" if ec else "unmapped"
+            if "etf_name" in updates and updates["etf_name"]:
+                existing["etf_name"] = updates["etf_name"].strip()
+            elif ec:
+                q = market.get_realtime_etf_quotes([f"{existing['etf_market']}{ec}"])
+                q_node = q.get(f"{existing['etf_market']}{ec}")
+                existing["etf_name"] = q_node["name"] if q_node and q_node.get("name") else f"ETF {ec}"
+            else:
+                existing["etf_name"] = "待确认关联 ETF"
+        existing["is_demo"] = 0
+        saved = database.update_holding_atomic(
+            existing,
+            expected_version=payload.expected_version,
+            clear_demo_tx=was_demo,
+        )
+        if saved is None:
+            raise HTTPException(
+                status_code=409,
+                detail="该持仓在编辑期间已发生交易或更新，请刷新页面后重试，避免覆盖最新金额。",
+            )
         return {"holding": saved}
 
     @app.delete("/api/holdings/{fund_code}")
@@ -434,7 +596,6 @@ def create_app(
         if not h:
             raise HTTPException(status_code=404, detail="请先将该基金添加到持仓列表")
         tx = database.add_transaction(payload.model_dump())
-        # Sync holding cost & current amount automatically for convenience
         if payload.tx_type == "buy":
             h["cost_amount"] = round(float(h["cost_amount"]) + payload.amount, 2)
             h["current_amount"] = round(float(h["current_amount"]) + payload.amount, 2)
@@ -522,8 +683,11 @@ def create_app(
     def save_ai_config(payload: AIConfigInput) -> dict[str, Any]:
         existing = database.get_setting("ai_config", {})
         new_cfg = payload.model_dump()
-        # Keep existing API key if user left blank while editing model/provider
-        if not new_cfg["api_key"].strip() and existing.get("api_key") and new_cfg["provider"] == existing.get("provider"):
+        if (
+            not new_cfg["api_key"].strip()
+            and existing.get("api_key")
+            and new_cfg["provider"] == existing.get("provider")
+        ):
             new_cfg["api_key"] = existing["api_key"]
         new_cfg["enabled"] = bool(new_cfg["api_key"].strip() or new_cfg["provider"] == "ollama")
         database.set_setting("ai_config", new_cfg)
@@ -542,7 +706,7 @@ def create_app(
         nt_codes = [s["etf_code"] for s in NATIONAL_TEAM_ETFS]
         smart_money = compute_smart_money_radar(
             market.get_realtime_etf_quotes(nt_symbols),
-            market.batch_get_etf_histories(nt_codes, days=260),
+            market.batch_get_etf_histories(nt_codes, days=750),
             market.get_market_fund_flow(days=15),
         )
         return ai_service.generate_portfolio_review(cfg, snap, smart_money)
@@ -562,9 +726,10 @@ def create_app(
         cats = sorted({h["category"] for h in database.list_holdings()})
         return ai_service.interpret_news(cfg, payload.title, payload.content, cats)
 
-    # Serve production frontend static build if present
-    if FRONTEND_DIST.exists():
-        assets_dir = FRONTEND_DIST / "assets"
+    # Serve production frontend static build (works both in dev and inside PyInstaller EXE)
+    frontend_dist = get_frontend_dist_dir()
+    if frontend_dist.exists():
+        assets_dir = frontend_dist / "assets"
         if assets_dir.exists():
             app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
 
@@ -572,10 +737,10 @@ def create_app(
         def spa_fallback(full_path: str) -> Any:
             if full_path.startswith("api/"):
                 raise HTTPException(status_code=404, detail="API not found")
-            candidate = FRONTEND_DIST / full_path
+            candidate = frontend_dist / full_path
             if candidate.is_file():
                 return FileResponse(str(candidate))
-            return FileResponse(str(FRONTEND_DIST / "index.html"))
+            return FileResponse(str(frontend_dist / "index.html"))
 
     return app
 

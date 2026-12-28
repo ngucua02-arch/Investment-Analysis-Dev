@@ -1,16 +1,45 @@
-"""SQLite persistence layer for Compound Compass."""
+"""SQLite persistence layer for Compound Compass (supports dev and PyInstaller frozen EXE)."""
 
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import sqlite3
+import sys
 import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
-BASE_DIR = Path(__file__).resolve().parents[2]
-DEFAULT_DB_PATH = BASE_DIR / "data" / "compass.db"
+
+def get_runtime_data_dir() -> Path:
+    """Keep user SQLite database in an independent user data dir when frozen (survives EXE rebuilds)."""
+    if getattr(sys, "frozen", False):
+        local_app = os.environ.get("LOCALAPPDATA")
+        base = Path(local_app) / "CompoundCompass" / "data" if local_app else Path.home() / ".compound-compass" / "data"
+        base.mkdir(parents=True, exist_ok=True)
+        # One-time safe migration if user placed a portable db next to the EXE
+        exe_legacy = Path(sys.executable).resolve().parent / "data" / "compass.db"
+        target_db = base / "compass.db"
+        if exe_legacy.is_file() and not target_db.exists():
+            shutil.copy2(exe_legacy, target_db)
+        return base
+    return Path(__file__).resolve().parents[2] / "data"
+
+
+def get_frontend_dist_dir() -> Path:
+    """Locate built frontend static assets in both dev and PyInstaller frozen bundles."""
+    if getattr(sys, "frozen", False):
+        meipass = Path(getattr(sys, "_MEIPASS", Path(sys.executable).resolve().parent))
+        candidate = meipass / "frontend" / "dist"
+        if candidate.exists():
+            return candidate
+        return Path(sys.executable).resolve().parent / "frontend" / "dist"
+    return Path(__file__).resolve().parents[2] / "frontend" / "dist"
+
+
+DEFAULT_DB_PATH = get_runtime_data_dir() / "compass.db"
 
 
 class Database:
@@ -44,12 +73,14 @@ class Database:
                     fund_name TEXT NOT NULL,
                     category TEXT NOT NULL,
                     share_class TEXT NOT NULL DEFAULT 'A',
-                    etf_code TEXT NOT NULL,
-                    etf_market TEXT NOT NULL DEFAULT 'sh',
-                    etf_name TEXT NOT NULL,
+                    etf_code TEXT NOT NULL DEFAULT '',
+                    etf_market TEXT NOT NULL DEFAULT '',
+                    etf_name TEXT NOT NULL DEFAULT '',
                     index_code TEXT NOT NULL DEFAULT '',
                     index_name TEXT NOT NULL DEFAULT '',
                     is_qdii INTEGER NOT NULL DEFAULT 0,
+                    mapping_status TEXT NOT NULL DEFAULT 'confirmed',
+                    version INTEGER NOT NULL DEFAULT 1,
                     cost_amount REAL NOT NULL DEFAULT 0,
                     current_amount REAL NOT NULL DEFAULT 0,
                     shares REAL NOT NULL DEFAULT 0,
@@ -67,7 +98,7 @@ class Database:
                     fund_code TEXT NOT NULL,
                     tx_date TEXT NOT NULL,
                     tx_type TEXT NOT NULL, -- buy | sell | dividend
-                    amount REAL NOT NULL,  -- positive RMB cash amount
+                    amount REAL NOT NULL,
                     shares REAL NOT NULL DEFAULT 0,
                     nav REAL NOT NULL DEFAULT 0,
                     fee REAL NOT NULL DEFAULT 0,
@@ -88,7 +119,19 @@ class Database:
                 );
                 """
             )
-            # Default plan & AI settings if absent
+            # Safe schema migration for V1 databases missing mapping_status
+            cols = {
+                row["name"] for row in conn.execute("PRAGMA table_info(holdings)").fetchall()
+            }
+            if "mapping_status" not in cols:
+                conn.execute(
+                    "ALTER TABLE holdings ADD COLUMN mapping_status TEXT NOT NULL DEFAULT 'confirmed'"
+                )
+            if "version" not in cols:
+                conn.execute(
+                    "ALTER TABLE holdings ADD COLUMN version INTEGER NOT NULL DEFAULT 1"
+                )
+
             defaults = {
                 "plan_config": json.dumps(
                     {
@@ -100,6 +143,7 @@ class Database:
                         "valuation_boost_low": 1.4,
                         "valuation_cut_high": 0.4,
                         "stop_profit_pct": 25.0,
+                        "max_sector_weight_pct": 15.0,
                     },
                     ensure_ascii=False,
                 ),
@@ -186,20 +230,21 @@ class Database:
             return dict(row) if row else None
 
     def upsert_holding(self, data: dict[str, Any]) -> dict[str, Any]:
+        payload = {"mapping_status": "confirmed", **data}
         with self.connect() as conn:
             conn.execute(
                 """
                 INSERT INTO holdings (
                     fund_code, fund_name, category, share_class,
                     etf_code, etf_market, etf_name, index_code, index_name,
-                    is_qdii, cost_amount, current_amount, shares,
+                    is_qdii, mapping_status, version, cost_amount, current_amount, shares,
                     target_weight, stop_profit_pct, is_demo, first_buy_date, notes,
                     updated_at
                 )
                 VALUES (
                     :fund_code, :fund_name, :category, :share_class,
                     :etf_code, :etf_market, :etf_name, :index_code, :index_name,
-                    :is_qdii, :cost_amount, :current_amount, :shares,
+                    :is_qdii, :mapping_status, 1, :cost_amount, :current_amount, :shares,
                     :target_weight, :stop_profit_pct, :is_demo, :first_buy_date, :notes,
                     CURRENT_TIMESTAMP
                 )
@@ -213,6 +258,8 @@ class Database:
                     index_code = excluded.index_code,
                     index_name = excluded.index_name,
                     is_qdii = excluded.is_qdii,
+                    mapping_status = excluded.mapping_status,
+                    version = holdings.version + 1,
                     cost_amount = excluded.cost_amount,
                     current_amount = excluded.current_amount,
                     shares = excluded.shares,
@@ -223,9 +270,9 @@ class Database:
                     notes = excluded.notes,
                     updated_at = CURRENT_TIMESTAMP
                 """,
-                data,
+                payload,
             )
-        return self.get_holding(data["fund_code"]) or data
+        return self.get_holding(payload["fund_code"]) or payload
 
     def delete_holding(self, fund_code: str) -> bool:
         with self.connect() as conn:
@@ -271,22 +318,105 @@ class Database:
             row = conn.execute("SELECT * FROM transactions WHERE id = ?", (cur.lastrowid,)).fetchone()
             return dict(row) if row else data
 
+    def update_holding_atomic(
+        self,
+        data: dict[str, Any],
+        expected_version: int | None = None,
+        clear_demo_tx: bool = False,
+    ) -> dict[str, Any] | None:
+        """Atomically update a holding with optimistic version check and optional demo tx cleanup in one transaction."""
+        with self.connect() as conn:
+            if expected_version is not None:
+                cur = conn.execute(
+                    """
+                    UPDATE holdings SET
+                        fund_name = :fund_name,
+                        category = :category,
+                        share_class = :share_class,
+                        etf_code = :etf_code,
+                        etf_market = :etf_market,
+                        etf_name = :etf_name,
+                        index_code = :index_code,
+                        index_name = :index_name,
+                        is_qdii = :is_qdii,
+                        mapping_status = :mapping_status,
+                        version = version + 1,
+                        cost_amount = :cost_amount,
+                        current_amount = :current_amount,
+                        shares = :shares,
+                        target_weight = :target_weight,
+                        stop_profit_pct = :stop_profit_pct,
+                        is_demo = :is_demo,
+                        first_buy_date = :first_buy_date,
+                        notes = :notes,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE fund_code = :fund_code AND version = :expected_version
+                    """,
+                    {**data, "expected_version": expected_version},
+                )
+            else:
+                cur = conn.execute(
+                    """
+                    UPDATE holdings SET
+                        fund_name = :fund_name,
+                        category = :category,
+                        share_class = :share_class,
+                        etf_code = :etf_code,
+                        etf_market = :etf_market,
+                        etf_name = :etf_name,
+                        index_code = :index_code,
+                        index_name = :index_name,
+                        is_qdii = :is_qdii,
+                        mapping_status = :mapping_status,
+                        version = version + 1,
+                        cost_amount = :cost_amount,
+                        current_amount = :current_amount,
+                        shares = :shares,
+                        target_weight = :target_weight,
+                        stop_profit_pct = :stop_profit_pct,
+                        is_demo = :is_demo,
+                        first_buy_date = :first_buy_date,
+                        notes = :notes,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE fund_code = :fund_code
+                    """,
+                    data,
+                )
+            if cur.rowcount == 0:
+                return None
+            if clear_demo_tx:
+                conn.execute(
+                    "DELETE FROM transactions WHERE fund_code = ? AND notes = '示例定投记录'",
+                    (data["fund_code"],),
+                )
+            row = conn.execute(
+                "SELECT * FROM holdings WHERE fund_code = ?", (data["fund_code"],)
+            ).fetchone()
+            return dict(row) if row else None
+
+    def delete_demo_transactions_for_fund(self, fund_code: str) -> int:
+        with self.connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM transactions WHERE fund_code = ? AND notes = '示例定投记录'",
+                (fund_code,),
+            )
+            return cur.rowcount
+
     def delete_transaction(self, tx_id: int) -> bool:
         with self.connect() as conn:
             cur = conn.execute("DELETE FROM transactions WHERE id = ?", (tx_id,))
             return cur.rowcount > 0
 
     def seed_demo_portfolio(self) -> list[dict[str, Any]]:
-        """Seed a realistic beginner-friendly Alipay multi-asset ETF portfolio for instant experience."""
         from .catalog import CATALOG_BY_CODE
 
         demo_specs = [
-            ("110020", 15000.0, 16350.0, 25.0, "2025-06-15"),  # 沪深300
-            ("007466", 12000.0, 13440.0, 20.0, "2025-05-15"),  # 红利低波
-            ("270042", 12000.0, 14520.0, 20.0, "2025-04-15"),  # 纳指100
-            ("013402", 8000.0, 8680.0, 10.0, "2025-08-15"),    # 恒生科技
-            ("000216", 7000.0, 8330.0, 15.0, "2025-07-15"),    # 黄金
-            ("019524", 6000.0, 6240.0, 10.0, "2025-09-15"),    # 30年国债
+            ("110020", 15000.0, 16350.0, 25.0, "2025-06-15"),
+            ("007466", 12000.0, 13440.0, 20.0, "2025-05-15"),
+            ("270042", 12000.0, 14520.0, 20.0, "2025-04-15"),
+            ("013402", 8000.0, 8680.0, 10.0, "2025-08-15"),
+            ("000216", 7000.0, 8330.0, 15.0, "2025-07-15"),
+            ("019524", 6000.0, 6240.0, 10.0, "2025-09-15"),
         ]
         seeded: list[dict[str, Any]] = []
         for code, cost, curr, target_w, first_date in demo_specs:
@@ -303,6 +433,7 @@ class Database:
                     "index_code": item.index_code,
                     "index_name": item.index_name,
                     "is_qdii": 1 if item.is_qdii else 0,
+                    "mapping_status": "confirmed",
                     "cost_amount": cost,
                     "current_amount": curr,
                     "shares": round(curr / 1.5, 2),
@@ -314,15 +445,12 @@ class Database:
                 }
             )
             seeded.append(h)
-            # Add sample monthly DCA transactions for realistic XIRR computation
-            existing_tx = self.list_transactions(code)
-            if not existing_tx:
-                installments = [
+            if not self.list_transactions(code):
+                for dt, amt in [
                     ("2025-09-15", round(cost * 0.35, 2)),
                     ("2025-12-15", round(cost * 0.35, 2)),
                     ("2026-06-15", round(cost * 0.30, 2)),
-                ]
-                for dt, amt in installments:
+                ]:
                     self.add_transaction(
                         {
                             "fund_code": code,

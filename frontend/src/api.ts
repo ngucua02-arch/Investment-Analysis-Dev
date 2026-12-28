@@ -44,6 +44,12 @@ export const api = {
   upsertHolding: (payload: Record<string, unknown>) =>
     request('/api/holdings', { method: 'POST', body: JSON.stringify(payload) }),
 
+  patchHolding: (fundCode: string, payload: Record<string, unknown>) =>
+    request(`/api/holdings/${encodeURIComponent(fundCode)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
   deleteHolding: (fundCode: string) =>
     request(`/api/holdings/${encodeURIComponent(fundCode)}`, { method: 'DELETE' }),
 

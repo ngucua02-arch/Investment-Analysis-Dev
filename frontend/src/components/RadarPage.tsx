@@ -191,13 +191,13 @@ export function RadarPage({ theme }: Props) {
             <table className="w-full text-left border-collapse">
               <thead>
                 <tr className="text-sm" style={{ color: 'var(--text-muted)', borderBottom: '1px solid var(--border-hairline)' }}>
-                  <th className="py-2.5 pr-3 font-medium">核心宽基 ETF</th>
-                  <th className="py-2.5 px-3 font-medium">市场角色</th>
-                  <th className="py-2.5 px-3 font-medium text-right">最新价 / 涨跌</th>
-                  <th className="py-2.5 px-3 font-medium text-right">今日成交 / 20日均</th>
-                  <th className="py-2.5 px-3 font-medium text-right">放量倍数</th>
-                  <th className="py-2.5 px-3 font-medium text-right">近5日放量</th>
-                  <th className="py-2.5 pl-3 font-medium">大资金状态灯</th>
+                  <th className="py-2.5 pr-3 font-medium whitespace-nowrap">核心宽基 ETF</th>
+                  <th className="py-2.5 px-3 font-medium whitespace-nowrap">市场角色</th>
+                  <th className="py-2.5 px-3 font-medium text-right whitespace-nowrap">最新价 / 涨跌</th>
+                  <th className="py-2.5 px-3 font-medium text-right whitespace-nowrap">今日成交 / 20日均</th>
+                  <th className="py-2.5 px-3 font-medium text-right whitespace-nowrap">放量倍数</th>
+                  <th className="py-2.5 px-3 font-medium text-right whitespace-nowrap">近5日放量</th>
+                  <th className="py-2.5 pl-3 font-medium whitespace-nowrap">大资金状态灯</th>
                 </tr>
               </thead>
               <tbody>
@@ -303,18 +303,20 @@ export function RadarPage({ theme }: Props) {
                 {/* Valuation temperature meter */}
                 <div className="mt-3.5">
                   <div className="flex justify-between text-xs mb-1">
-                    <span style={{ color: 'var(--text-muted)' }}>估值温度（{m.temp_zone}）</span>
-                    <span className="num font-semibold">{m.temperature}° / 100°</span>
+                    <span style={{ color: 'var(--text-muted)' }}>近3年水温（{m.temp_zone}）</span>
+                    <span className="num font-semibold">
+                      {m.temperature !== null ? `${m.temperature}° / 100°` : '待确认关联'}
+                    </span>
                   </div>
                   <div className="h-2 rounded-full overflow-hidden" style={{ backgroundColor: 'var(--bg-subtle)' }}>
                     <div
                       className="h-full rounded-full"
                       style={{
-                        width: `${Math.min(100, Math.max(4, m.temperature))}%`,
+                        width: m.temperature !== null ? `${Math.min(100, Math.max(4, m.temperature))}%` : '0%',
                         backgroundColor:
-                          m.temperature < 35
+                          (m.temperature ?? 50) < 35
                             ? 'var(--accent)'
-                            : m.temperature < 68
+                            : (m.temperature ?? 50) < 68
                               ? 'var(--info)'
                               : 'var(--up)',
                       }}
@@ -325,7 +327,9 @@ export function RadarPage({ theme }: Props) {
                 <div className="grid grid-cols-3 gap-2 mt-3.5 text-xs">
                   <div className="surface-subtle px-2.5 py-2">
                     <div style={{ color: 'var(--text-muted)' }}>时机综合分</div>
-                    <div className="num text-sm font-semibold mt-0.5">{m.timing_score} 分</div>
+                    <div className="num text-sm font-semibold mt-0.5">
+                      {m.timing_score !== null ? `${m.timing_score} 分` : '--'}
+                    </div>
                   </div>
                   <div className="surface-subtle px-2.5 py-2">
                     <div style={{ color: 'var(--text-muted)' }}>距年内高点</div>

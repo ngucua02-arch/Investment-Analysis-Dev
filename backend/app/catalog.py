@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, asdict
 from typing import Any
 
@@ -10,17 +11,20 @@ from typing import Any
 class FundCatalogItem:
     fund_code: str
     fund_name: str
-    category: str  # A股宽基 | 红利稳健 | 海外QDII | 行业主题 | 黄金商品 | 固收债基
-    share_class: str  # A | C
-    etf_code: str  # 6-digit exchange ETF code
-    etf_market: str  # sh | sz
+    category: str  # A股宽基 | 红利稳健 | 海外QDII | 行业主题 | 黄金商品 | 固收债基 | 混合/待确认
+    share_class: str  # A | C | E
+    etf_code: str  # 6-digit exchange ETF code (empty if unmapped)
+    etf_market: str  # sh | sz | ''
     etf_name: str
-    index_code: str  # CSI/benchmark code if available
+    index_code: str
     index_name: str
     is_qdii: bool = False
+    mapping_status: str = "confirmed"  # confirmed | inferred | unmapped
 
     @property
     def tencent_symbol(self) -> str:
+        if not self.etf_code or not self.etf_market:
+            return ""
         return f"{self.etf_market}{self.etf_code}"
 
     def to_dict(self) -> dict[str, Any]:
@@ -60,6 +64,8 @@ POPULAR_FUNDS: list[FundCatalogItem] = [
     FundCatalogItem("013403", "华夏恒生科技ETF联接C", "海外QDII", "C", "513180", "sh", "恒生科技指数ETF", "HSTECH", "恒生科技", True),
     FundCatalogItem("000071", "华夏恒生ETF联接A", "海外QDII", "A", "159920", "sz", "恒生ETF", "HSI", "恒生指数", True),
     # 行业主题
+    FundCatalogItem("021533", "天弘半导体设备指数C", "行业主题", "C", "159516", "sz", "半导体设备ETF", "931743", "中证半导体材料设备"),
+    FundCatalogItem("021532", "天弘半导体设备指数A", "行业主题", "A", "159516", "sz", "半导体设备ETF", "931743", "中证半导体材料设备"),
     FundCatalogItem("008281", "国泰CES半导体芯片ETF联接A", "行业主题", "A", "512760", "sh", "芯片ETF", "990001", "中华半导体芯片"),
     FundCatalogItem("008282", "国泰CES半导体芯片ETF联接C", "行业主题", "C", "512760", "sh", "芯片ETF", "990001", "中华半导体芯片"),
     FundCatalogItem("012733", "华夏中证人工智能ETF联接A", "行业主题", "A", "159819", "sz", "人工智能ETF", "930713", "CS人工智"),
@@ -129,45 +135,139 @@ PORTFOLIO_TEMPLATES: dict[str, dict[str, Any]] = {
     },
 }
 
+# High-volatility categories that must enforce single-position caps for beginners
+HIGH_VOLATILITY_CATEGORIES = {"行业主题", "混合/待确认"}
 
-def infer_mapping_from_name(fund_code: str, fund_name: str) -> dict[str, Any]:
-    """Best-effort mapping for arbitrary 6-digit off-market fund codes not in POPULAR_FUNDS."""
+
+def detect_share_class(fund_name: str) -> str:
+    clean = (fund_name or "").strip().upper()
+    m = re.search(r"([ACE])\s*$", clean)
+    if m:
+        return m.group(1)
+    if "C类" in clean:
+        return "C"
+    if "E类" in clean:
+        return "E"
+    return "A"
+
+
+def infer_etf_market(etf_code: str) -> str:
+    c = (etf_code or "").strip()
+    if not c:
+        return ""
+    return "sh" if c.startswith(("5", "6")) else "sz"
+
+
+def infer_mapping_from_name(
+    fund_code: str,
+    fund_name: str,
+    fund_type: str = "",
+) -> dict[str, Any]:
+    """Infer off-market fund category & benchmark ETF safely. NEVER silently mis-maps unknown funds to CSI 300."""
     if fund_code in CATALOG_BY_CODE:
         return CATALOG_BY_CODE[fund_code].to_dict()
 
-    name = fund_name or f"场外基金 {fund_code}"
-    share_class = "C" if name.upper().endswith("C") else "A"
+    name = (fund_name or "").strip()
+    is_unknown_name = (not name) or name.startswith("场外基金 ")
+    share_class = detect_share_class(name)
+
+    if is_unknown_name:
+        return FundCatalogItem(
+            fund_code=fund_code,
+            fund_name=f"未识别基金 {fund_code}",
+            category="混合/待确认",
+            share_class=share_class,
+            etf_code="",
+            etf_market="",
+            etf_name="待确认关联 ETF",
+            index_code="",
+            index_name="",
+            is_qdii=False,
+            mapping_status="unmapped",
+        ).to_dict()
+
+    # Ordered from specific sub-sectors to broad indices to prevent false matches
     rules = [
+        ("半导体设备", "行业主题", "159516", "sz", "半导体设备ETF", "931743", "中证半导体材料设备", False),
+        ("半导体材料", "行业主题", "159516", "sz", "半导体设备ETF", "931743", "中证半导体材料设备", False),
+        ("半导体", "行业主题", "512480", "sh", "半导体ETF", "H30184", "中证全指半导体", False),
+        ("芯片", "行业主题", "512760", "sh", "芯片ETF", "990001", "中华半导体芯片", False),
+        ("人工智能", "行业主题", "159819", "sz", "人工智能ETF", "930713", "CS人工智", False),
+        ("机器人", "行业主题", "562500", "sh", "机器人ETF", "H30590", "中证机器人", False),
+        ("算力", "行业主题", "515880", "sh", "通信ETF", "931160", "中证全指通信设备", False),
+        ("有色金属", "行业主题", "512400", "sh", "有色金属ETF", "000819", "中证申万有色", False),
+        ("军工", "行业主题", "512660", "sh", "军工ETF", "399967", "中证军工", False),
+        ("光伏", "行业主题", "515790", "sh", "光伏ETF", "931151", "中证光伏产业", False),
+        ("新能源", "行业主题", "516160", "sh", "新能源ETF", "399808", "中证新能", False),
+        ("证券", "行业主题", "512880", "sh", "证券ETF", "399975", "中证全指证券", False),
+        ("券商", "行业主题", "512000", "sh", "券商ETF", "399975", "中证全指证券", False),
+        ("银行", "行业主题", "512800", "sh", "银行ETF", "399986", "中证银行", False),
+        ("白酒", "行业主题", "512690", "sh", "酒ETF", "399997", "中证白酒", False),
+        ("消费", "行业主题", "159928", "sz", "消费ETF", "000932", "中证主要消费", False),
+        ("恒生医疗", "海外QDII", "513060", "sh", "恒生医疗ETF", "HSHCI", "恒生医疗保健", True),
+        ("恒生医药", "海外QDII", "513060", "sh", "恒生医疗ETF", "HSHCI", "恒生医疗保健", True),
+        ("医药", "行业主题", "512010", "sh", "医药ETF", "000933", "中证医药", False),
+        ("医疗", "行业主题", "512170", "sh", "医疗ETF", "399989", "中证医疗", False),
+        ("港股通红利", "红利稳健", "513530", "sh", "港股通红利ETF", "930914", "港股通高股息", True),
+        ("红利低波100", "红利稳健", "515100", "sh", "红利低波100ETF", "930955", "红利低波100", False),
+        ("红利低波", "红利稳健", "512890", "sh", "红利低波ETF", "H30269", "中证红利低波", False),
+        ("红利", "红利稳健", "515080", "sh", "中证红利ETF", "000922", "中证红利", False),
+        ("高股息", "红利稳健", "515080", "sh", "中证红利ETF", "000922", "中证红利", False),
         ("沪深300", "A股宽基", "510300", "sh", "沪深300ETF", "000300", "沪深300", False),
         ("A500", "A股宽基", "512050", "sh", "A500ETF基金", "000510", "中证A500", False),
         ("中证500", "A股宽基", "510500", "sh", "中证500ETF", "000905", "中证500", False),
         ("中证1000", "A股宽基", "512100", "sh", "中证1000ETF", "000852", "中证1000", False),
+        ("中证2000", "A股宽基", "563300", "sh", "中证2000ETF", "932000", "中证2000", False),
         ("创业板", "A股宽基", "159915", "sz", "创业板ETF", "399006", "创业板指", False),
-        ("科创", "A股宽基", "588000", "sh", "科创50ETF", "000688", "科创50", False),
+        ("科创50", "A股宽基", "588000", "sh", "科创50ETF", "000688", "科创50", False),
+        ("科创板", "A股宽基", "588000", "sh", "科创50ETF", "000688", "科创50", False),
         ("上证50", "A股宽基", "510050", "sh", "上证50ETF", "000016", "上证50", False),
-        ("红利", "红利稳健", "512890", "sh", "红利低波ETF", "H30269", "中证红利低波", False),
         ("纳斯达克", "海外QDII", "513100", "sh", "纳指ETF", "NDX", "纳斯达克100", True),
         ("纳指", "海外QDII", "513100", "sh", "纳指ETF", "NDX", "纳斯达克100", True),
         ("标普", "海外QDII", "513500", "sh", "标普500ETF", "SPX", "标普500", True),
-        ("恒生科技", "海外QDII", "513180", "sh", "恒生科技ETF", "HSTECH", "恒生科技", True),
+        ("恒生科技", "海外QDII", "513180", "sh", "恒生科技指数ETF", "HSTECH", "恒生科技", True),
         ("恒生", "海外QDII", "159920", "sz", "恒生ETF", "HSI", "恒生指数", True),
+        ("日经", "海外QDII", "513520", "sh", "日经ETF", "N225", "日经225", True),
         ("黄金", "黄金商品", "518880", "sh", "黄金ETF", "AU9999", "上海金", False),
-        ("芯片", "行业主题", "512760", "sh", "芯片ETF", "990001", "半导体芯片", False),
-        ("半导体", "行业主题", "512760", "sh", "芯片ETF", "990001", "半导体芯片", False),
-        ("人工智能", "行业主题", "159819", "sz", "人工智能ETF", "930713", "CS人工智", False),
-        ("医药", "行业主题", "512010", "sh", "医药ETF", "000933", "中证医药", False),
-        ("医疗", "行业主题", "512010", "sh", "医药ETF", "000933", "中证医药", False),
-        ("银行", "行业主题", "512800", "sh", "银行ETF", "399986", "中证银行", False),
-        ("白酒", "行业主题", "512690", "sh", "酒ETF", "399997", "中证白酒", False),
-        ("国债", "固收债基", "511090", "sh", "30年国债ETF", "931567", "30年国债", False),
-        ("债", "固收债基", "511260", "sh", "十年国债ETF", "000140", "10年国债", False),
+        ("30年国债", "固收债基", "511090", "sh", "30年国债ETF", "931567", "30年国债", False),
+        ("30年期国债", "固收债基", "511090", "sh", "30年国债ETF", "931567", "30年国债", False),
+        ("国债", "固收债基", "511260", "sh", "十年国债ETF", "000140", "10年国债", False),
+        ("国开债", "固收债基", "511260", "sh", "十年国债ETF", "000140", "10年国债", False),
     ]
     for kw, cat, etf_c, mkt, etf_n, idx_c, idx_n, is_qdii in rules:
         if kw in name:
             return FundCatalogItem(
-                fund_code, name, cat, share_class, etf_c, mkt, etf_n, idx_c, idx_n, is_qdii
+                fund_code, name, cat, share_class, etf_c, mkt, etf_n, idx_c, idx_n, is_qdii, "inferred"
             ).to_dict()
 
+    # Category hint from official fund_type without guessing a wrong exchange ETF
+    ft = fund_type or ""
+    if "债" in ft or "债" in name:
+        cat = "固收债基"
+        is_qdii = False
+    elif "QDII" in ft.upper():
+        cat = "海外QDII"
+        is_qdii = True
+    elif "商品" in ft:
+        cat = "黄金商品"
+        is_qdii = False
+    elif "指数" in ft:
+        cat = "行业主题"
+        is_qdii = False
+    else:
+        cat = "混合/待确认"
+        is_qdii = False
+
     return FundCatalogItem(
-        fund_code, name, "A股宽基", share_class, "510300", "sh", "沪深300ETF华泰柏瑞", "000300", "沪深300", False
+        fund_code=fund_code,
+        fund_name=name,
+        category=cat,
+        share_class=share_class,
+        etf_code="",
+        etf_market="",
+        etf_name="待确认关联 ETF",
+        index_code="",
+        index_name="",
+        is_qdii=is_qdii,
+        mapping_status="unmapped",
     ).to_dict()

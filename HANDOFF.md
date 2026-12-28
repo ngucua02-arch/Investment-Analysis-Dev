@@ -1,8 +1,8 @@
 # 复利罗盘（Compound Compass）跨机开发交接文档
 
 > **仓库地址**：`https://github.com/ngucua02-arch/Investment-Analysis-Dev`  
-> **当前阶段**：V1.0 完整 MVP 已开发、通过单元测试与内置浏览器实机验收，可立即可用并持续迭代 V2。  
-> **交接日期**：2026-12-25
+> **当前阶段**：V2.0 桌面 `.exe` 版已完成（含 P0 数据可信度重铸、P1 纯小白 UI 精修、PyWebView + PyInstaller 原生桌面封装、7 项回归测试与 `.exe` 冒烟验证全绿）。  
+> **交接日期**：2026-12-28
 
 ---
 
@@ -27,7 +27,10 @@ git clone https://github.com/ngucua02-arch/Investment-Analysis-Dev.git
 cd Investment-Analysis-Dev
 # 1) 首次双击或运行 setup.bat（自动建 Python 3.12 环境、装前后端依赖、构建前端、跑 pytest）
 .\setup.bat
-# 2) 日常启动（单端口托管前后端 http://127.0.0.1:8765）
+# 2) 构建并生成原生 Windows 桌面应用 dist\CompoundCompass\CompoundCompass.exe
+powershell -ExecutionPolicy Bypass -File .\build_exe.ps1
+
+# 3) 或使用浏览器开发/网页方式启动 (http://127.0.0.1:8765)
 .\start.bat
 ```
 

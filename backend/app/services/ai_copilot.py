@@ -146,18 +146,23 @@ class AICopilotService:
                 f"- **主力与大盘雷达**：{smart_money.get('verdict', '暂无')}（宽基放量比 {smart_money.get('basket_volume_ratio', 1):.2f}x，大盘平均温度 {smart_money.get('avg_broad_temperature', 50)}°）。",
                 f"- **纪律定投建议**：{plan.get('summary', '')}",
             ]
-            top_opp = sorted(holdings, key=lambda h: h.get("metrics", {}).get("timing_score", 50), reverse=True)
+            top_opp = sorted(
+                [h for h in holdings if h.get("metrics", {}).get("timing_score") is not None],
+                key=lambda h: h.get("metrics", {}).get("timing_score", 0),
+                reverse=True,
+            )
             if top_opp:
                 best = top_opp[0]
                 lines.append(
-                    f"- **当前最具性价比标的**：`{best['fund_name']}`（温度 {best['metrics']['temperature']}°，时机分 {best['metrics']['timing_score']}），{best['metrics']['beginner_advice']}"
+                    f"- **当前最具性价比标的**：`{best['fund_name']}`（3年水温 {best['metrics']['temperature']}°，时机分 {best['metrics']['timing_score']}），{best['metrics']['beginner_advice']}"
                 )
             lines.append("\n> 提示：在下方填入 DeepSeek / Gemini / OpenAI / Ollama 接口信息后，即可升级为大模型深度自然语言研报。")
             return {"mode": "rule_fallback", "content": "\n".join(lines)}
 
         holdings_brief = "\n".join(
             f"- {h['fund_name']}({h['fund_code']}, {h['category']}): 现值¥{h['current_amount']:.0f}, 盈亏{h['profit_pct']:+.1f}%, "
-            f"今日估算{h['today_est_pct']:+.2f}%, 估值温度{h['metrics']['temperature']}°, 时机分{h['metrics']['timing_score']}, "
+            f"今日估算{h['today_est_pct']:+.2f}%, 3年水温{h['metrics']['temperature'] if h['metrics']['temperature'] is not None else '待确认'}°, "
+            f"时机分{h['metrics']['timing_score'] if h['metrics']['timing_score'] is not None else '待确认'}, "
             f"距年内高点回撤{h['metrics']['drawdown_1y_pct']:.1f}%"
             for h in holdings
         )
@@ -200,16 +205,19 @@ class AICopilotService:
 
         if not self._is_configured(config):
             risks = []
+            temp_val = m.get("temperature")
             if action == "buy":
-                if m.get("temperature", 50) > 70:
-                    risks.append(f"该标的估值温度已达 {m.get('temperature')}°，处于偏热区间，一次性重仓容易买在阶段高位。")
+                if temp_val is None:
+                    risks.append("该基金尚未绑定对应场内 ETF 或缺少历史行情，建议先确认关联标的后再决定是否加仓。")
+                elif temp_val > 70:
+                    risks.append(f"该标的近3年水温已达 {temp_val}°，处于偏高区间，一次性重仓容易买在阶段高位。")
                 if holding.get("is_qdii"):
                     risks.append("该标的为海外 QDII 基金，受汇率与美港股隔夜波动影响，支付宝申购确认周期通常为 T+2。")
                 risks.append(f"该标的近 1 年最大回撤 {m.get('max_drawdown_pct', 0):.1f}%，请确认这笔 ¥{amount:,.0f} 资金未来 1-2 年内不会急用。")
             else:
                 risks.append("请先在支付宝查看该基金各笔份额的持有天数，避开持有不满 7 天（1.5% 惩罚性赎回费）的份额。")
-                if m.get("temperature", 50) < 35:
-                    risks.append(f"当前估值温度仅 {m.get('temperature')}° 处于低位，若非急需用钱，低位割肉容易卖在地板上。")
+                if temp_val is not None and temp_val < 35:
+                    risks.append(f"当前3年水温仅 {temp_val}° 处于低位，若非急需用钱，低位割肉容易卖在地板上。")
             content = (
                 f"### 免费规则版 · {action_cn}前反方风控体检（{holding['fund_name']} ¥{amount:,.0f}）\n"
                 + "\n".join(f"- {r}" for r in risks)

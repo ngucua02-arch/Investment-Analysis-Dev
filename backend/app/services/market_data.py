@@ -1,26 +1,28 @@
-"""Live market data fetching with Tencent primary K-line/quote, circuit-breaker fallback, and SQLite cache."""
+"""Live market data fetching with proxy-bypass direct domestic links, full 20k+ China fund directory, and 3Y K-lines."""
 
 from __future__ import annotations
 
+import json
 import logging
+import os
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, Iterator
 
 import akshare as ak
-import efinance as ef
 import httpx
 import pandas as pd
 
-from ..catalog import CATALOG_BY_CODE, POPULAR_FUNDS, infer_mapping_from_name
+from ..catalog import CATALOG_BY_CODE, POPULAR_FUNDS, infer_etf_market, infer_mapping_from_name
 from ..db import Database, db as default_db
 
 logger = logging.getLogger(__name__)
 
-TENCENT_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+DOMESTIC_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
     "Referer": "https://gu.qq.com/",
 }
 
@@ -34,20 +36,37 @@ def _safe_float(val: Any, default: float = 0.0) -> float:
         return default
 
 
-def _infer_etf_market(etf_code: str) -> str:
-    code = etf_code.strip()
-    if code.startswith(("5", "6")):
-        return "sh"
-    return "sz"
+@contextmanager
+def _bypass_system_proxy() -> Iterator[None]:
+    """Temporarily disable system proxy env vars when calling akshare/requests for domestic CN finance endpoints."""
+    keys = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
+    saved = {k: os.environ.get(k) for k in keys if k in os.environ}
+    prev_no_proxy = os.environ.get("NO_PROXY")
+    try:
+        for k in saved:
+            os.environ.pop(k, None)
+        os.environ["NO_PROXY"] = "*"
+        yield
+    finally:
+        for k, v in saved.items():
+            if v is not None:
+                os.environ[k] = v
+        if prev_no_proxy is None:
+            os.environ.pop("NO_PROXY", None)
+        else:
+            os.environ["NO_PROXY"] = prev_no_proxy
 
 
 class MarketDataService:
     def __init__(self, database: Database = default_db) -> None:
         self.db = database
         self._em_blocked_until: float = 0.0
+        self._fund_dir_mem: dict[str, tuple[str, str, str]] | None = None
+        # trust_env=False avoids Windows VPN/proxy SSL EOF failures on domestic CN finance hosts
         self._client = httpx.Client(
-            headers=TENCENT_HEADERS,
-            timeout=httpx.Timeout(7.0, connect=4.0),
+            headers=DOMESTIC_HEADERS,
+            trust_env=False,
+            timeout=httpx.Timeout(8.0, connect=4.5),
             limits=httpx.Limits(max_connections=16, max_keepalive_connections=8),
         )
 
@@ -58,12 +77,125 @@ class MarketDataService:
         self._em_blocked_until = time.time() + seconds
 
     # ------------------------------------------------------------------
-    # 1. Tencent ultra-fast realtime ETF quotes
+    # 0. Full China 20,000+ Public Mutual Fund Directory (Tiantian direct)
+    # ------------------------------------------------------------------
+    def _load_full_fund_directory(self) -> dict[str, tuple[str, str, str]]:
+        """Load {fund_code: (name, fund_type, pinyin_abbr)} cached in SQLite for 7 days."""
+        if self._fund_dir_mem is not None:
+            return self._fund_dir_mem
+
+        cache_key = "cn_full_fund_dir_v1"
+        cached, _ = self.db.get_cache(cache_key, max_age_sec=7 * 86400)
+        if isinstance(cached, dict) and len(cached) > 1000:
+            self._fund_dir_mem = {k: (v[0], v[1], v[2]) for k, v in cached.items()}
+            return self._fund_dir_mem
+
+        parsed: dict[str, list[str]] = {}
+        try:
+            resp = self._client.get(
+                "https://fund.eastmoney.com/js/fundcode_search.js",
+                headers={**DOMESTIC_HEADERS, "Referer": "https://fund.eastmoney.com/"},
+                timeout=12.0,
+            )
+            text = resp.text
+            m = re.search(r"var\s+r\s*=\s*(\[\[.*\]\])\s*;?", text, re.S)
+            if m:
+                arr = json.loads(m.group(1))
+                for row in arr:
+                    if isinstance(row, list) and len(row) >= 4:
+                        code = str(row[0]).strip()
+                        abbr = str(row[1]).strip().upper()
+                        name = str(row[2]).strip()
+                        ftype = str(row[3]).strip()
+                        if len(code) == 6:
+                            parsed[code] = [name, ftype, abbr]
+        except Exception as exc:
+            logger.warning("Failed to fetch full CN fund directory: %s", exc)
+
+        if parsed:
+            self.db.set_cache(cache_key, parsed)
+            self._fund_dir_mem = {k: (v[0], v[1], v[2]) for k, v in parsed.items()}
+            return self._fund_dir_mem
+
+        stale, _ = self.db.get_cache(cache_key, max_age_sec=None)
+        if isinstance(stale, dict) and stale:
+            self._fund_dir_mem = {k: (v[0], v[1], v[2]) for k, v in stale.items()}
+            return self._fund_dir_mem
+
+        return {}
+
+    def resolve_fund_info(self, fund_code: str) -> dict[str, Any]:
+        """Resolve exact official name, share class, category, and safe ETF mapping for any 6-digit fund code."""
+        code = fund_code.strip()
+        if code in CATALOG_BY_CODE:
+            return CATALOG_BY_CODE[code].to_dict()
+
+        fdir = self._load_full_fund_directory()
+        entry = fdir.get(code)
+        if entry:
+            name, ftype, _ = entry
+            mapped = infer_mapping_from_name(code, name, ftype)
+            mapped["official_fund_type"] = ftype
+            return mapped
+
+        return infer_mapping_from_name(code, "", "")
+
+    def lookup_fund_metadata(self, query: str) -> list[dict[str, Any]]:
+        """Search built-in curated catalog first, then 20,000+ full China mutual fund directory."""
+        q = query.strip()
+        if not q:
+            return [item.to_dict() for item in POPULAR_FUNDS]
+
+        q_lower = q.lower()
+        q_upper = q.upper()
+        results: list[dict[str, Any]] = []
+        seen: set[str] = set()
+
+        # 1) Curated popular Alipay ETF feeder catalog (highest precision)
+        for item in POPULAR_FUNDS:
+            if (
+                q_lower in item.fund_code.lower()
+                or q_lower in item.fund_name.lower()
+                or q_lower in item.category.lower()
+                or q_lower in item.index_name.lower()
+                or q_lower in item.etf_code.lower()
+            ):
+                results.append(item.to_dict())
+                seen.add(item.fund_code)
+
+        # 2) Full 20,000+ China fund directory
+        fdir = self._load_full_fund_directory()
+        if re.fullmatch(r"\d{6}", q) and q not in seen:
+            entry = fdir.get(q)
+            if entry:
+                mapped = infer_mapping_from_name(q, entry[0], entry[1])
+                mapped["official_fund_type"] = entry[1]
+                results.insert(0, mapped)
+                seen.add(q)
+            else:
+                results.insert(0, infer_mapping_from_name(q, "", ""))
+                seen.add(q)
+        elif fdir and len(results) < 20:
+            # Prefer ETF / index / QDII / bond / gold funds in broad keyword search
+            for code, (name, ftype, abbr) in fdir.items():
+                if code in seen:
+                    continue
+                if q_lower in code or q_lower in name.lower() or (len(q) >= 2 and q_upper in abbr):
+                    mapped = infer_mapping_from_name(code, name, ftype)
+                    mapped["official_fund_type"] = ftype
+                    results.append(mapped)
+                    seen.add(code)
+                    if len(results) >= 25:
+                        break
+
+        return results[:25]
+
+    # ------------------------------------------------------------------
+    # 1. Tencent ultra-fast realtime ETF quotes (direct, no proxy)
     # ------------------------------------------------------------------
     def get_realtime_etf_quotes(
         self, symbols: list[str], force_refresh: bool = False
     ) -> dict[str, dict[str, Any]]:
-        """Fetch realtime ETF quotes via qt.gtimg.cn (symbols like ['sh510300', 'sz159915'])."""
         clean_symbols = sorted({s.strip().lower() for s in symbols if s and s.strip()})
         if not clean_symbols:
             return {}
@@ -79,8 +211,7 @@ class MarketDataService:
             url = f"https://qt.gtimg.cn/q={','.join(clean_symbols)}"
             resp = self._client.get(url)
             resp.encoding = "gbk"
-            text = resp.text
-            for line in text.splitlines():
+            for line in resp.text.splitlines():
                 m = re.match(r'v_([a-z0-9]+)="(.*)";?', line.strip())
                 if not m:
                     continue
@@ -98,7 +229,12 @@ class MarketDataService:
                 low_price = _safe_float(parts[34])
                 turnover_wan = _safe_float(parts[37])
                 amplitude = _safe_float(parts[43]) if len(parts) > 43 else 0.0
-                quote_time = parts[30] if len(parts) > 30 else ""
+                raw_time = parts[30] if len(parts) > 30 else ""
+                fmt_time = (
+                    f"{raw_time[:4]}-{raw_time[4:6]}-{raw_time[6:8]} {raw_time[8:10]}:{raw_time[10:12]}"
+                    if len(raw_time) >= 12 and raw_time[:12].isdigit()
+                    else datetime.now().strftime("%Y-%m-%d %H:%M")
+                )
                 if price <= 0 and prev_close > 0:
                     price = prev_close
                 result[sym] = {
@@ -115,7 +251,7 @@ class MarketDataService:
                     "volume": round(volume_hands, 2),
                     "turnover_yi": round(turnover_wan / 10000.0, 3),
                     "amplitude": round(amplitude, 2),
-                    "quote_time": quote_time,
+                    "quote_time": fmt_time,
                     "source": "tencent_live",
                     "fetched_at": datetime.now().strftime("%H:%M:%S"),
                 }
@@ -134,10 +270,13 @@ class MarketDataService:
         return {}
 
     # ------------------------------------------------------------------
-    # 2. Tencent intraday minute curve for live watchlist chart
+    # 2. Tencent intraday minute curve
     # ------------------------------------------------------------------
     def get_etf_minute_series(self, tencent_symbol: str) -> dict[str, Any]:
         sym = tencent_symbol.strip().lower()
+        if not sym:
+            return {"symbol": "", "name": "", "prev_close": 0.0, "points": [], "source": "unmapped"}
+
         cache_key = f"etf_min:{sym}"
         cached, _ = self.db.get_cache(cache_key, max_age_sec=30)
         if cached:
@@ -183,21 +322,24 @@ class MarketDataService:
         return {"symbol": sym, "name": sym, "prev_close": 0.0, "points": [], "source": "unavailable"}
 
     # ------------------------------------------------------------------
-    # 3. Historical daily ETF K-line (Tencent PRIMARY -> AkShare fallback with breaker)
+    # 3. 3-Year Historical daily ETF K-line (750 trading days via Tencent direct)
     # ------------------------------------------------------------------
-    def get_etf_history(self, etf_code: str, days: int = 260) -> list[dict[str, Any]]:
-        code = etf_code.strip()
-        cache_key = f"etf_hist_v2:{code}"
+    def get_etf_history(self, etf_code: str, days: int = 750) -> list[dict[str, Any]]:
+        code = (etf_code or "").strip()
+        if not code:
+            return []
+
+        cache_key = f"etf_hist_v3_750:{code}"
         cached, _ = self.db.get_cache(cache_key, max_age_sec=6 * 3600)
         if cached:
             return cached[-days:] if len(cached) > days else cached
 
         records: list[dict[str, Any]] = []
-        sym = f"{_infer_etf_market(code)}{code}"
+        sym = f"{infer_etf_market(code)}{code}"
 
-        # Primary: Tencent fqkline (fast, reliable, zero EastMoney IP throttle)
+        # Primary: Tencent fqkline 750 days (~3 years) direct
         try:
-            url = f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={sym},day,,,320,qfq"
+            url = f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={sym},day,,,750,qfq"
             resp = self._client.get(url)
             raw = resp.json()
             node = raw.get("data", {}).get(sym, {})
@@ -211,10 +353,9 @@ class MarketDataService:
                 cl = _safe_float(row[2])
                 hi = _safe_float(row[3])
                 lo = _safe_float(row[4])
-                vol_hands = _safe_float(row[5])  # hands (100 shares)
+                vol_hands = _safe_float(row[5])
                 chg_pct = round(((cl - prev_c) / prev_c) * 100.0, 2) if prev_c > 0 else 0.0
                 prev_c = cl if cl > 0 else prev_c
-                # Approximate RMB turnover = hands * 100 * close
                 est_turnover = vol_hands * 100.0 * cl
                 records.append(
                     {
@@ -230,22 +371,23 @@ class MarketDataService:
                     }
                 )
         except Exception as exc:
-            logger.warning("Tencent fqkline failed for %s: %s", sym, exc)
+            logger.warning("Tencent 750d fqkline failed for %s: %s", sym, exc)
 
-        # Fallback: AkShare EastMoney (only if circuit breaker is closed)
+        # Fallback: AkShare EastMoney (only if breaker closed)
         if not records and not self._is_em_blocked():
             end_dt = datetime.now()
             start_dt = end_dt - timedelta(days=int(days * 1.5))
             try:
-                df = ak.fund_etf_hist_em(
-                    symbol=code,
-                    period="daily",
-                    start_date=start_dt.strftime("%Y%m%d"),
-                    end_date=end_dt.strftime("%Y%m%d"),
-                    adjust="qfq",
-                )
+                with _bypass_system_proxy():
+                    df = ak.fund_etf_hist_em(
+                        symbol=code,
+                        period="daily",
+                        start_date=start_dt.strftime("%Y%m%d"),
+                        end_date=end_dt.strftime("%Y%m%d"),
+                        adjust="qfq",
+                    )
                 if df is not None and not df.empty:
-                    for _, r in df.tail(320).iterrows():
+                    for _, r in df.tail(750).iterrows():
                         records.append(
                             {
                                 "date": str(r.get("日期", ""))[:10],
@@ -271,78 +413,7 @@ class MarketDataService:
         return (stale[-days:] if stale and len(stale) > days else stale) or []
 
     # ------------------------------------------------------------------
-    # 4. Off-market fund NAV history & info lookup
-    # ------------------------------------------------------------------
-    def get_fund_nav_history(self, fund_code: str, limit: int = 260) -> list[dict[str, Any]]:
-        code = fund_code.strip()
-        cache_key = f"fund_nav:{code}"
-        cached, _ = self.db.get_cache(cache_key, max_age_sec=6 * 3600)
-        if cached:
-            return cached[-limit:] if len(cached) > limit else cached
-
-        records: list[dict[str, Any]] = []
-        try:
-            df = ak.fund_open_fund_info_em(symbol=code, indicator="单位净值走势")
-            if df is not None and not df.empty:
-                for _, r in df.tail(limit).iterrows():
-                    records.append(
-                        {
-                            "date": str(r.get("净值日期", ""))[:10],
-                            "nav": _safe_float(r.get("单位净值")),
-                            "change_pct": _safe_float(r.get("日增长率")),
-                        }
-                    )
-        except Exception as exc:
-            logger.warning("ak.fund_open_fund_info_em failed for %s: %s", code, exc)
-
-        if records:
-            self.db.set_cache(cache_key, records)
-            return records
-
-        stale, _ = self.db.get_cache(cache_key, max_age_sec=None)
-        return stale or []
-
-    def lookup_fund_metadata(self, query: str) -> list[dict[str, Any]]:
-        q = query.strip()
-        if not q:
-            return [item.to_dict() for item in POPULAR_FUNDS]
-
-        q_lower = q.lower()
-        matches = [
-            item.to_dict()
-            for item in POPULAR_FUNDS
-            if q_lower in item.fund_code.lower()
-            or q_lower in item.fund_name.lower()
-            or q_lower in item.category.lower()
-            or q_lower in item.index_name.lower()
-            or q_lower in item.etf_code.lower()
-        ]
-
-        if re.fullmatch(r"\d{6}", q) and q not in CATALOG_BY_CODE:
-            live_name = self._fetch_live_fund_name(q)
-            inferred = infer_mapping_from_name(q, live_name)
-            inferred["is_custom_lookup"] = True
-            matches.insert(0, inferred)
-
-        return matches[:25]
-
-    def _fetch_live_fund_name(self, fund_code: str) -> str:
-        cache_key = f"fund_name:{fund_code}"
-        cached, _ = self.db.get_cache(cache_key, max_age_sec=7 * 86400)
-        if cached:
-            return str(cached)
-        try:
-            info = ef.fund.get_base_info(fund_code)
-            if isinstance(info, pd.Series) and "基金简称" in info:
-                name = str(info["基金简称"])
-                self.db.set_cache(cache_key, name)
-                return name
-        except Exception as exc:
-            logger.warning("ef.fund.get_base_info failed for %s: %s", fund_code, exc)
-        return f"场外基金 {fund_code}"
-
-    # ------------------------------------------------------------------
-    # 5. Fund top holdings penetration
+    # 4. Fund top holdings penetration (direct, no proxy)
     # ------------------------------------------------------------------
     def get_fund_top_holdings(self, fund_code: str) -> list[dict[str, Any]]:
         code = fund_code.strip()
@@ -355,7 +426,8 @@ class MarketDataService:
         holdings: list[dict[str, Any]] = []
         for y in (year, str(int(year) - 1)):
             try:
-                df = ak.fund_portfolio_hold_em(symbol=code, date=y)
+                with _bypass_system_proxy():
+                    df = ak.fund_portfolio_hold_em(symbol=code, date=y)
                 if df is not None and not df.empty:
                     if "季度" in df.columns:
                         latest_q = df["季度"].iloc[0]
@@ -378,7 +450,7 @@ class MarketDataService:
         return holdings
 
     # ------------------------------------------------------------------
-    # 6. Market main-force / super-large order fund flow
+    # 5. Market main-force / super-large order fund flow (direct)
     # ------------------------------------------------------------------
     def get_market_fund_flow(self, days: int = 20) -> list[dict[str, Any]]:
         cache_key = "mkt_flow_v2"
@@ -389,7 +461,8 @@ class MarketDataService:
         records: list[dict[str, Any]] = []
         if not self._is_em_blocked():
             try:
-                df = ak.stock_fund_flow_market_em()
+                with _bypass_system_proxy():
+                    df = ak.stock_fund_flow_market_em()
                 if df is not None and not df.empty:
                     for _, r in df.tail(30).iterrows():
                         records.append(
@@ -416,7 +489,7 @@ class MarketDataService:
         return (stale[-days:] if stale and len(stale) > days else stale) or []
 
     # ------------------------------------------------------------------
-    # 7. Real-time financial news (CLS primary -> EM backup)
+    # 6. Real-time financial news (CLS primary -> EM backup, direct)
     # ------------------------------------------------------------------
     def get_realtime_news(self, limit: int = 45, force_refresh: bool = False) -> list[dict[str, Any]]:
         cache_key = f"news:{limit}"
@@ -427,7 +500,8 @@ class MarketDataService:
 
         items: list[dict[str, Any]] = []
         try:
-            df = ak.stock_news_global_cls(symbol="全部")
+            with _bypass_system_proxy():
+                df = ak.stock_news_global_cls(symbol="全部")
             if df is not None and not df.empty:
                 for _, r in df.head(limit).iterrows():
                     title = str(r.get("标题", "")).strip()
@@ -451,7 +525,8 @@ class MarketDataService:
 
         if not items and not self._is_em_blocked():
             try:
-                df = ak.stock_news_global_em()
+                with _bypass_system_proxy():
+                    df = ak.stock_news_global_em()
                 if df is not None and not df.empty:
                     for _, r in df.head(limit).iterrows():
                         items.append(
@@ -474,9 +549,9 @@ class MarketDataService:
         return stale or []
 
     # ------------------------------------------------------------------
-    # 8. Concurrent batch ETF history loader (unified cache key)
+    # 7. Concurrent batch ETF history loader (3-year unified cache)
     # ------------------------------------------------------------------
-    def batch_get_etf_histories(self, etf_codes: list[str], days: int = 260) -> dict[str, list[dict[str, Any]]]:
+    def batch_get_etf_histories(self, etf_codes: list[str], days: int = 750) -> dict[str, list[dict[str, Any]]]:
         unique_codes = sorted({c.strip() for c in etf_codes if c and c.strip()})
         if not unique_codes:
             return {}
@@ -485,7 +560,7 @@ class MarketDataService:
             futures = {pool.submit(self.get_etf_history, code, days): code for code in unique_codes}
             for fut, code in futures.items():
                 try:
-                    results[code] = fut.result(timeout=12)
+                    results[code] = fut.result(timeout=14)
                 except Exception as exc:
                     logger.warning("Batch history failed for %s: %s", code, exc)
                     results[code] = []

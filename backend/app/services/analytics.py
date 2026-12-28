@@ -1,4 +1,5 @@
-"""Quantitative analytics engine: XIRR, valuation temperature, smart-money radar, DCA/rebalance planner, news sentiment."""
+"""Quantitative analytics engine V2: exact XIRR, 3Y asset-aware position/temperature with audit trail,
+guardrailed beginner DCA/rebalance planner with exact budget rounding, smart-money radar, and news sentiment."""
 
 from __future__ import annotations
 
@@ -9,14 +10,13 @@ from typing import Any
 import numpy as np
 from scipy.optimize import brentq
 
-from ..catalog import NATIONAL_TEAM_ETFS, PORTFOLIO_TEMPLATES
+from ..catalog import HIGH_VOLATILITY_CATEGORIES, NATIONAL_TEAM_ETFS, PORTFOLIO_TEMPLATES
 
 
 # ----------------------------------------------------------------------
 # 1. Exact XIRR calculation (inspired by xalpha)
 # ----------------------------------------------------------------------
 def calculate_xirr(cashflows: list[tuple[date, float]]) -> float | None:
-    """Compute annualized XIRR given list of (date, cashflow) where investments are negative and terminal value positive."""
     if len(cashflows) < 2:
         return None
     has_pos = any(cf > 0 for _, cf in cashflows)
@@ -37,10 +37,8 @@ def calculate_xirr(cashflows: list[tuple[date, float]]) -> float | None:
         return sum(a / ((1.0 + rate) ** t) for a, t in zip(amounts, years))
 
     try:
-        # Try common bracket first, widen if needed
         for low, high in [(-0.95, 5.0), (-0.999, 20.0), (-0.9999, 100.0)]:
-            f_low, f_high = npv(low), npv(high)
-            if f_low * f_high <= 0:
+            if npv(low) * npv(high) <= 0:
                 r = brentq(npv, low, high, maxiter=200)
                 if math.isfinite(r):
                     return round(r * 100.0, 2)
@@ -49,21 +47,35 @@ def calculate_xirr(cashflows: list[tuple[date, float]]) -> float | None:
     return None
 
 
+def _basis_label_for_category(category: str) -> str:
+    if category == "黄金商品":
+        return "近3年价格位置（黄金无PE，看历史价格水位与半年线偏离）"
+    if category == "固收债基":
+        return "近3年净值位置（债基看利率周期与压舱石稳健度）"
+    if category == "行业主题":
+        return "近3年价格与均线位置（高波动行业，严控单赛道仓位）"
+    return "近3年价格分位与120日均线偏离（综合水位参考）"
+
+
 # ----------------------------------------------------------------------
-# 2. Single-ETF quantitative diagnostics & beginner 3-lamp timing score
+# 2. Single-ETF 3-Year Quantitative Diagnostics & Audit Trail
 # ----------------------------------------------------------------------
 def compute_etf_metrics(
     history: list[dict[str, Any]],
     live_quote: dict[str, Any] | None = None,
     category: str = "A股宽基",
+    mapping_status: str = "confirmed",
 ) -> dict[str, Any]:
-    """Compute valuation temperature (0-100), MA bias, drawdown, volatility, volume ratio, and beginner advice."""
-    if not history:
+    """Compute 3-year asset-aware water-level temperature (or None if unmapped/missing — NEVER fakes 50°)."""
+    basis_label = _basis_label_for_category(category)
+
+    if mapping_status == "unmapped":
         return {
-            "latest_price": live_quote["price"] if live_quote else 0.0,
-            "change_pct": live_quote["change_pct"] if live_quote else 0.0,
-            "temperature": 50.0,
-            "temp_zone": "数据待同步",
+            "data_ready": False,
+            "latest_price": 0.0,
+            "change_pct": 0.0,
+            "temperature": None,
+            "temp_zone": "待确认关联",
             "ma20_bias_pct": 0.0,
             "ma60_bias_pct": 0.0,
             "ma120_bias_pct": 0.0,
@@ -72,16 +84,58 @@ def compute_etf_metrics(
             "volatility_60d_pct": 0.0,
             "sharpe_1y": 0.0,
             "volume_ratio_20d": 1.0,
-            "timing_score": 50,
-            "signal_label": "正常观察",
-            "signal_tone": "neutral",
-            "beginner_advice": "暂无足够历史行情数据，请稍后刷新同步。",
+            "timing_score": None,
+            "signal_label": "需先确认关联ETF",
+            "signal_tone": "caution",
+            "beginner_advice": "系统尚未自动匹配到该基金对应的场内 ETF，为避免错误指导，已暂停自动建议。请在「持仓与定投」点编辑手动绑定对应 ETF 代码。",
+            "audit": {
+                "basis_label": "尚未绑定关联场内 ETF",
+                "history_start": "",
+                "history_end": "",
+                "history_days": 0,
+                "min_price": 0.0,
+                "max_price": 0.0,
+                "price_percentile": None,
+                "quote_source": "unmapped",
+            },
         }
 
-    closes = np.array([h["close"] for h in history if h.get("close", 0) > 0], dtype=float)
-    vols = np.array([h.get("volume", 0.0) for h in history if h.get("close", 0) > 0], dtype=float)
-    if len(closes) == 0:
-        return compute_etf_metrics([], live_quote, category)
+    valid_rows = [h for h in history if h.get("close", 0) > 0]
+    if len(valid_rows) < 20:
+        return {
+            "data_ready": False,
+            "latest_price": live_quote["price"] if live_quote else 0.0,
+            "change_pct": live_quote["change_pct"] if live_quote else 0.0,
+            "temperature": None,
+            "temp_zone": "历史数据待同步",
+            "ma20_bias_pct": 0.0,
+            "ma60_bias_pct": 0.0,
+            "ma120_bias_pct": 0.0,
+            "drawdown_1y_pct": 0.0,
+            "max_drawdown_pct": 0.0,
+            "volatility_60d_pct": 0.0,
+            "sharpe_1y": 0.0,
+            "volume_ratio_20d": 1.0,
+            "timing_score": None,
+            "signal_label": "数据同步中",
+            "signal_tone": "neutral",
+            "beginner_advice": "暂无足够历史行情样本（至少需 20 个交易日），请点击右上角「同步行情」后重试。",
+            "audit": {
+                "basis_label": basis_label,
+                "history_start": valid_rows[0]["date"] if valid_rows else "",
+                "history_end": valid_rows[-1]["date"] if valid_rows else "",
+                "history_days": len(valid_rows),
+                "min_price": 0.0,
+                "max_price": 0.0,
+                "price_percentile": None,
+                "quote_source": live_quote["source"] if live_quote else "unavailable",
+            },
+        }
+
+    closes = np.array([h["close"] for h in valid_rows], dtype=float)
+    vols = np.array([h.get("volume", 0.0) for h in valid_rows], dtype=float)
+    hist_start = valid_rows[0]["date"]
+    hist_end = valid_rows[-1]["date"]
 
     latest_price = (
         float(live_quote["price"])
@@ -91,11 +145,10 @@ def compute_etf_metrics(
     change_pct = (
         float(live_quote["change_pct"])
         if live_quote
-        else float(history[-1].get("change_pct", 0.0))
+        else float(valid_rows[-1].get("change_pct", 0.0))
     )
 
-    # Moving averages
-    ma20 = float(np.mean(closes[-20:])) if len(closes) >= 20 else float(np.mean(closes))
+    ma20 = float(np.mean(closes[-20:]))
     ma60 = float(np.mean(closes[-60:])) if len(closes) >= 60 else float(np.mean(closes))
     ma120 = float(np.mean(closes[-120:])) if len(closes) >= 120 else float(np.mean(closes))
 
@@ -103,7 +156,7 @@ def compute_etf_metrics(
     ma60_bias = ((latest_price - ma60) / ma60 * 100.0) if ma60 > 0 else 0.0
     ma120_bias = ((latest_price - ma120) / ma120 * 100.0) if ma120 > 0 else 0.0
 
-    # 1Y drawdown from high & historical max drawdown
+    # 1-year drawdown & max drawdown
     window_1y = closes[-250:] if len(closes) >= 250 else closes
     high_1y = float(np.max(window_1y))
     drawdown_1y = ((latest_price - high_1y) / high_1y * 100.0) if high_1y > 0 else 0.0
@@ -112,77 +165,88 @@ def compute_etf_metrics(
     dd_series = (window_1y - cum_max) / np.where(cum_max > 0, cum_max, 1.0)
     max_drawdown = float(np.min(dd_series) * 100.0)
 
-    # 60d annualized volatility & 1Y Sharpe (rf = 2.0%)
-    if len(closes) >= 20:
-        rets = np.diff(closes) / closes[:-1]
-        recent_rets = rets[-60:] if len(rets) >= 60 else rets
-        vol_60d = float(np.std(recent_rets) * math.sqrt(252) * 100.0)
-        rets_1y = rets[-250:] if len(rets) >= 250 else rets
-        ann_ret = float(np.mean(rets_1y) * 252)
-        ann_vol = float(np.std(rets_1y) * math.sqrt(252))
-        sharpe_1y = ((ann_ret - 0.02) / ann_vol) if ann_vol > 1e-6 else 0.0
-    else:
-        vol_60d = 0.0
-        sharpe_1y = 0.0
+    rets = np.diff(closes) / closes[:-1]
+    recent_rets = rets[-60:] if len(rets) >= 60 else rets
+    vol_60d = float(np.std(recent_rets) * math.sqrt(252) * 100.0)
+    rets_1y = rets[-250:] if len(rets) >= 250 else rets
+    ann_ret = float(np.mean(rets_1y) * 252)
+    ann_vol = float(np.std(rets_1y) * math.sqrt(252))
+    sharpe_1y = ((ann_ret - 0.02) / ann_vol) if ann_vol > 1e-6 else 0.0
 
-    # 20d volume ratio (handles live intraday vs daily history)
     avg_vol_20 = float(np.mean(vols[-21:-1])) if len(vols) >= 22 else float(np.mean(vols))
-    latest_vol = float(live_quote["volume"]) if live_quote and live_quote.get("volume", 0) > 0 else float(vols[-1])
+    latest_vol = (
+        float(live_quote["volume"])
+        if live_quote and live_quote.get("volume", 0) > 0
+        else float(vols[-1])
+    )
     vol_ratio = (latest_vol / avg_vol_20) if avg_vol_20 > 0 else 1.0
 
-    # Valuation / position temperature (0-100):
-    # Combines historical price percentile (65%) + normalized MA120 deviation (35%)
+    # Asset-aware 3-year water-level temperature (0-100)
     pct_rank = float(np.mean(closes <= latest_price) * 100.0)
-    bias_score = float(np.clip(50.0 + ma120_bias * 2.2, 0.0, 100.0))
-    temperature = round(float(np.clip(pct_rank * 0.65 + bias_score * 0.35, 2.0, 98.0)), 1)
+    bias_score = float(np.clip(50.0 + ma120_bias * 2.0, 0.0, 100.0))
+
+    if category == "黄金商品":
+        # Gold has no PE; rely primarily on 3Y price percentile + mild MA120 anchor
+        temperature = round(float(np.clip(pct_rank * 0.75 + bias_score * 0.25, 2.0, 98.0)), 1)
+    elif category == "固收债基":
+        # Bond ETFs trend gently upward; dampen percentile extremes so bonds stay steady ballast
+        temperature = round(float(np.clip(50.0 + (pct_rank - 50.0) * 0.55 + ma120_bias * 3.0, 15.0, 85.0)), 1)
+    else:
+        temperature = round(float(np.clip(pct_rank * 0.65 + bias_score * 0.35, 2.0, 98.0)), 1)
 
     if temperature < 25:
-        temp_zone = "黄金坑·极低估"
+        temp_zone = "历史低位区"
     elif temperature < 42:
-        temp_zone = "便宜区·低估"
+        temp_zone = "偏低区间"
     elif temperature < 65:
-        temp_zone = "合理区间"
+        temp_zone = "中性合理区"
     elif temperature < 80:
-        temp_zone = "偏热区·谨慎"
+        temp_zone = "偏热警示区"
     else:
-        temp_zone = "过热区·防回撤"
+        temp_zone = "历史高位区"
 
-    # Beginner timing score (higher = better buying window for long-term DCA)
-    # Rewards lower temperature, healthy pullback from high, and institutional volume on dips
+    is_high_vol = category in HIGH_VOLATILITY_CATEGORIES
     timing = 100.0 - temperature
     if drawdown_1y <= -12.0:
-        timing += 8.0
+        timing += 6.0 if not is_high_vol else 3.0
     elif drawdown_1y <= -6.0:
-        timing += 4.0
-    if vol_ratio >= 1.6 and change_pct <= 0.2:
-        timing += 6.0  # dip with heavy volume absorption
+        timing += 3.0
+    if vol_ratio >= 1.6 and change_pct <= 0.2 and category == "A股宽基":
+        timing += 6.0
     if category == "固收债基":
-        # Bonds are ballast; keep timing steady unless extreme spike
-        timing = float(np.clip(58.0 - (temperature - 50.0) * 0.35, 35.0, 75.0))
-    timing_score = int(round(float(np.clip(timing, 5.0, 96.0))))
+        timing = float(np.clip(60.0 - (temperature - 50.0) * 0.3, 40.0, 72.0))
+    timing_score = int(round(float(np.clip(timing, 5.0, 95.0))))
 
-    if timing_score >= 72:
-        signal_label = "黄金坑·可加倍定投"
-        signal_tone = "opportunity"
-        advice = f"当前温度 {temperature}° 处于低位，距年内高点回撤 {abs(drawdown_1y):.1f}%，适合按计划加大定投摊薄成本。"
-    elif timing_score >= 56:
-        signal_label = "偏低·优先配置"
+    if is_high_vol and timing_score >= 65:
+        signal_label = "低位·小额分批关注"
         signal_tone = "good"
-        advice = f"当前温度 {temperature}° 性价比不错，可保持正常或略高于基准的定投节奏。"
+        advice = (
+            f"近 {len(valid_rows)} 个交易日水温 {temperature}° 偏低，但属于高波动行业基金，"
+            "切忌盲目加倍重仓，建议严控单行业占比 ≤15%，小额分批定投。"
+        )
+    elif timing_score >= 72:
+        signal_label = "低位窗口·可适度多投"
+        signal_tone = "opportunity"
+        advice = f"近 {len(valid_rows)} 个交易日水温 {temperature}° 处于低位，距年内高点回撤 {abs(drawdown_1y):.1f}%，可按计划适度提高定投额。"
+    elif timing_score >= 56:
+        signal_label = "偏低·优先定投"
+        signal_tone = "good"
+        advice = f"水温 {temperature}° 性价比不错，可保持正常或略高于基准的定投节奏。"
     elif timing_score >= 40:
-        signal_label = "合理·按计划定投"
+        signal_label = "中性·按纪律定投"
         signal_tone = "neutral"
-        advice = f"当前温度 {temperature}° 位于中性区间，不追高不恐慌，按既定日期稳步定投即可。"
+        advice = f"水温 {temperature}° 位于中性区间，不追高不恐慌，按既定日期稳步定投即可。"
     elif timing_score >= 25:
         signal_label = "偏热·减少加仓"
         signal_tone = "caution"
-        advice = f"当前温度 {temperature}° 偏高（高于半年线 {ma120_bias:+.1f}%），建议减半定投，切忌一次性重仓追高。"
+        advice = f"水温 {temperature}° 偏高（高于半年线 {ma120_bias:+.1f}%），建议减半定投，切忌一次性追高。"
     else:
-        signal_label = "过热·准备分批止盈"
+        signal_label = "高位·防回撤/分批止盈"
         signal_tone = "risk"
-        advice = f"当前温度 {temperature}° 进入过热区，建议暂停加仓；若持仓盈利已达目标线，可分 2-3 批锁定利润。"
+        advice = f"水温 {temperature}° 处于近3年高位区，建议暂停加仓；盈利若达止盈线可分 2-3 批落袋。"
 
     return {
+        "data_ready": True,
         "latest_price": round(latest_price, 4),
         "change_pct": round(change_pct, 2),
         "temperature": temperature,
@@ -199,6 +263,16 @@ def compute_etf_metrics(
         "signal_label": signal_label,
         "signal_tone": signal_tone,
         "beginner_advice": advice,
+        "audit": {
+            "basis_label": basis_label,
+            "history_start": hist_start,
+            "history_end": hist_end,
+            "history_days": len(valid_rows),
+            "min_price": round(float(np.min(closes)), 4),
+            "max_price": round(float(np.max(closes)), 4),
+            "price_percentile": round(pct_rank, 1),
+            "quote_source": live_quote["source"] if live_quote else "history_close",
+        },
     }
 
 
@@ -210,7 +284,6 @@ def compute_smart_money_radar(
     etf_histories: dict[str, list[dict[str, Any]]],
     market_flow: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    """Detect institutional/national-team accumulation signals across core broad-market ETFs."""
     items: list[dict[str, Any]] = []
     surge_count = 0
     dip_buy_count = 0
@@ -223,12 +296,13 @@ def compute_smart_money_radar(
         quote = etf_quotes.get(sym)
         hist = etf_histories.get(code, [])
 
-        # Historical 20-day avg turnover (in 亿元) & volume
         hist_turnovers = [h.get("turnover", 0.0) / 1e8 for h in hist[-21:-1] if h.get("turnover", 0) > 0]
         avg_to_20 = float(np.mean(hist_turnovers)) if hist_turnovers else 0.0
 
-        latest_to = quote["turnover_yi"] if quote and quote.get("turnover_yi", 0) > 0 else (
-            hist[-1]["turnover"] / 1e8 if hist else 0.0
+        latest_to = (
+            quote["turnover_yi"]
+            if quote and quote.get("turnover_yi", 0) > 0
+            else (hist[-1]["turnover"] / 1e8 if hist else 0.0)
         )
         latest_pct = quote["change_pct"] if quote else (hist[-1].get("change_pct", 0.0) if hist else 0.0)
         latest_price = quote["price"] if quote else (hist[-1].get("close", 0.0) if hist else 0.0)
@@ -237,14 +311,12 @@ def compute_smart_money_radar(
         total_turnover_yi += latest_to
         total_avg_turnover_yi += avg_to_20
 
-        # Count recent 5 trading days with elevated volume (>1.35x 20d avg)
         recent_surge_days = 0
         if len(hist) >= 25 and avg_to_20 > 0:
             for h in hist[-5:]:
                 if (h.get("turnover", 0.0) / 1e8) >= avg_to_20 * 1.35:
                     recent_surge_days += 1
 
-        # Classify single broad ETF signal
         if vol_ratio >= 1.8 and latest_pct <= 0.3:
             status = "疑似护盘放量吸筹"
             tone = "opportunity"
@@ -278,13 +350,12 @@ def compute_smart_money_radar(
                 "avg_turnover_20d_yi": round(avg_to_20, 2),
                 "volume_ratio": vol_ratio,
                 "recent_5d_surge_days": recent_surge_days,
-                "temperature": metrics["temperature"],
+                "temperature": metrics["temperature"] if metrics["temperature"] is not None else 50.0,
                 "status": status,
                 "tone": tone,
             }
         )
 
-    # Market super-large order net flow (last 5 days)
     recent_5_flow = market_flow[-5:] if market_flow else []
     super_5d_yi = round(sum(f.get("super_net_yi", 0.0) for f in recent_5_flow), 2)
     main_5d_yi = round(sum(f.get("main_net_yi", 0.0) for f in recent_5_flow), 2)
@@ -293,7 +364,6 @@ def compute_smart_money_radar(
     basket_ratio = round(total_turnover_yi / total_avg_turnover_yi, 2) if total_avg_turnover_yi > 0 else 1.0
     avg_temp = round(float(np.mean([it["temperature"] for it in items])), 1) if items else 50.0
 
-    # Composite institutional entry score (0-100)
     score = 45.0
     score += min(25.0, max(-10.0, (basket_ratio - 1.0) * 28.0))
     score += dip_buy_count * 7.0
@@ -309,28 +379,28 @@ def compute_smart_money_radar(
         verdict_tone = "opportunity"
         explanation = (
             f"核心宽基 ETF 总成交额达 {total_turnover_yi:.1f} 亿元（20日均值的 {basket_ratio:.2f} 倍），"
-            f"其中 {dip_buy_count} 只出现下跌放量承接特征，大盘温度 {avg_temp}°，是小白分批跟随布局的高胜率窗口。"
+            f"其中 {dip_buy_count} 只出现下跌放量承接特征，大盘3年水温 {avg_temp}°，是分批布局宽基的高胜率窗口。"
         )
     elif surge_count >= 2 or super_5d_yi > 80:
         verdict = "偏积极：大资金活跃承接中"
         verdict_tone = "good"
         explanation = (
             f"宽基 ETF 整体量能比 {basket_ratio:.2f}x，近 5 日全市场超大单累计净流入 {super_5d_yi:+.1f} 亿元，"
-            f"机构资金态度偏积极，可坚持按定投计划执行。"
+            "机构资金态度偏积极，可坚持按定投计划执行。"
         )
     elif super_5d_yi < -150 and basket_ratio < 0.9:
         verdict = "偏谨慎：主力资金缩量流出"
         verdict_tone = "caution"
         explanation = (
             f"近 5 日超大单累计净流出 {abs(super_5d_yi):.1f} 亿元且宽基量能偏弱（{basket_ratio:.2f}x），"
-            f"短期缺乏大资金护盘脉冲，切勿急躁一把梭哈，保持小额定投等待放量信号。"
+            "短期缺乏大资金护盘脉冲，切勿急躁重仓，保持小额定投等待放量信号。"
         )
     else:
         verdict = "平稳期：暂无极端护盘或出逃信号"
         verdict_tone = "neutral"
         explanation = (
             f"六大核心宽基 ETF 合计成交 {total_turnover_yi:.1f} 亿元（20日均值的 {basket_ratio:.2f} 倍），"
-            f"市场处于常态博弈阶段，按既定估值定投纪律推进即可。"
+            "市场处于常态博弈阶段，按既定定投纪律推进即可。"
         )
 
     return {
@@ -352,18 +422,19 @@ def compute_smart_money_radar(
 
 
 # ----------------------------------------------------------------------
-# 4. Smart DCA & Rebalancing Action Plan Engine
+# 4. Guardrailed Beginner DCA & Rebalancing Action Plan (Exact Budget Cap)
 # ----------------------------------------------------------------------
 def generate_dca_action_plan(
     enriched_holdings: list[dict[str, Any]],
     plan_config: dict[str, Any],
 ) -> dict[str, Any]:
-    """Generate concrete RMB allocation for next Alipay DCA cycle based on target weights + valuation temperature."""
+    """Generate exact RMB allocation guaranteed NEVER to exceed budget, with unmapped safety & sector cap guardrails."""
     budget = float(plan_config.get("dca_budget", 3000.0))
     boost_low = float(plan_config.get("valuation_boost_low", 1.4))
     cut_high = float(plan_config.get("valuation_cut_high", 0.4))
     rebalance_tol = float(plan_config.get("rebalance_threshold_pct", 5.0))
     default_stop_profit = float(plan_config.get("stop_profit_pct", 25.0))
+    max_sector_weight = float(plan_config.get("max_sector_weight_pct", 15.0))
 
     if not enriched_holdings:
         return {
@@ -377,7 +448,9 @@ def generate_dca_action_plan(
     total_value = sum(max(0.0, float(h.get("current_amount", 0.0))) for h in enriched_holdings)
     target_sum = sum(max(0.0, float(h.get("target_weight", 0.0))) for h in enriched_holdings)
 
-    raw_scores: list[tuple[dict[str, Any], float, str, str, float, float]] = []
+    raw_rows: list[dict[str, Any]] = []
+    ready_temps: list[float] = []
+
     for h in enriched_holdings:
         curr_amt = max(0.0, float(h.get("current_amount", 0.0)))
         curr_weight = (curr_amt / total_value * 100.0) if total_value > 0 else 0.0
@@ -386,16 +459,51 @@ def generate_dca_action_plan(
             if target_sum > 0
             else 100.0 / len(enriched_holdings)
         )
-        drift = curr_weight - target_w  # positive = overweight, negative = underweight
-        temp = float(h.get("metrics", {}).get("temperature", 50.0))
+        drift = curr_weight - target_w
+        metrics = h.get("metrics", {})
+        data_ready = bool(metrics.get("data_ready", True))
+        temp = metrics.get("temperature")
+        mapping_status = h.get("mapping_status", "confirmed")
         profit_pct = float(h.get("profit_pct", 0.0))
         stop_profit = float(h.get("stop_profit_pct", default_stop_profit))
+        is_high_vol = h.get("category") in HIGH_VOLATILITY_CATEGORIES
+
+        if mapping_status == "unmapped" or not data_ready or temp is None:
+            raw_rows.append(
+                {
+                    "h": h,
+                    "score": 0.0,
+                    "action": "待确认暂不建议",
+                    "reason": "该基金尚未绑定对应场内 ETF 或缺少历史行情，已暂停自动建议以防误导；请先点击编辑确认关联。",
+                    "curr_w": round(curr_weight, 1),
+                    "target_w": round(target_w, 1),
+                    "temp": None,
+                }
+            )
+            continue
+
+        ready_temps.append(float(temp))
+
+        # High-volatility sector guardrail: cap single sector weight and disallow aggressive 1.4x doubling
+        if is_high_vol and curr_weight >= max_sector_weight:
+            raw_rows.append(
+                {
+                    "h": h,
+                    "score": 0.0,
+                    "action": "单行业触顶暂缓",
+                    "reason": f"属于高波动行业基金，当前占比 {curr_weight:.1f}% 已达新手安全护栏（≤{max_sector_weight:.0f}%），本期暂停加仓控风险。",
+                    "curr_w": round(curr_weight, 1),
+                    "target_w": round(target_w, 1),
+                    "temp": float(temp),
+                }
+            )
+            continue
 
         # Valuation multiplier
         if temp < 30:
-            val_mult = boost_low
+            val_mult = min(1.15, boost_low) if is_high_vol else boost_low
         elif temp < 45:
-            val_mult = 1.0 + (boost_low - 1.0) * 0.5
+            val_mult = 1.0 + (min(1.15, boost_low) - 1.0) * 0.5 if is_high_vol else 1.0 + (boost_low - 1.0) * 0.5
         elif temp < 68:
             val_mult = 1.0
         elif temp < 80:
@@ -403,7 +511,7 @@ def generate_dca_action_plan(
         else:
             val_mult = 0.0
 
-        # Rebalance gap multiplier (buy more of underweight assets, pause heavily overweight ones)
+        # Rebalance drift multiplier
         if drift < -rebalance_tol:
             drift_mult = 1.35
         elif drift < -1.5:
@@ -415,64 +523,140 @@ def generate_dca_action_plan(
         else:
             drift_mult = 1.0
 
-        # Stop-profit / overheating brake
         if profit_pct >= stop_profit and temp >= 72:
             weight_score = 0.0
             action = "触发分批止盈"
-            reason = f"累计盈利 {profit_pct:+.1f}% 已达止盈线且温度 {temp}° 偏高，建议在支付宝分批赎回 20%-30% 落袋为安（注意避开持有<7天份额）。"
+            reason = f"累计盈利 {profit_pct:+.1f}% 已达止盈线且3年水温 {temp}° 偏高，建议分批赎回 20%-30%（注意避开持有<7天份额）。"
         elif val_mult == 0.0:
             weight_score = 0.0
-            action = "过热暂缓定投"
-            reason = f"当前温度 {temp}° 进入过热区，本期暂停买入，将预算留给更便宜的资产。"
+            action = "高位暂缓定投"
+            reason = f"当前3年水温 {temp}° 进入高位区，本期暂停买入，把预算留给更便宜的资产。"
         elif drift > rebalance_tol * 1.4:
             weight_score = 0.0
             action = "超配暂缓买入"
             reason = f"当前占比 {curr_weight:.1f}% 已超目标 {target_w:.1f}%，本期暂不追加，靠增量资金自然再平衡。"
         else:
             weight_score = max(0.0, target_w * val_mult * drift_mult)
-            if val_mult > 1.1 and drift < 0:
-                action = "加倍定投"
-                reason = f"低估（{temp}°）且欠配 {abs(drift):.1f}%，高性价比布局窗口，建议超额配置。"
+            if is_high_vol and temp < 45:
+                action = "小额分批定投"
+                reason = f"水温 {temp}° 偏低，但高波动行业严控单仓（≤{max_sector_weight:.0f}%），建议温和分批布局。"
+            elif val_mult > 1.1 and drift < 0:
+                action = "低位适度多投"
+                reason = f"近3年低位（{temp}°）且欠配 {abs(drift):.1f}%，高性价比布局窗口，适度增加本期定投。"
             elif val_mult > 1.1:
-                action = "低估多投"
-                reason = f"估值温度 {temp}° 位于便宜区，按估值加权适度多买。"
+                action = "低位优先定投"
+                reason = f"3年水温 {temp}° 位于偏低区，按权重适度多配。"
             elif val_mult < 0.8 or drift > 2.0:
                 action = "减量定投"
                 reason = f"当前偏热（{temp}°）或略微超配，收缩本期买入额控制成本。"
             else:
                 action = "正常定投"
-                reason = f"温度 {temp}° 合理、仓位贴近目标，按纪律稳步定投。"
+                reason = f"水温 {temp}° 处于中性区间、仓位贴近目标，按纪律稳步定投。"
 
-        raw_scores.append((h, weight_score, action, reason, round(curr_weight, 1), round(target_w, 1)))
+        raw_rows.append(
+            {
+                "h": h,
+                "score": weight_score,
+                "action": action,
+                "reason": reason,
+                "curr_w": round(curr_weight, 1),
+                "target_w": round(target_w, 1),
+                "temp": float(temp),
+            }
+        )
 
-    score_sum = sum(s[1] for s in raw_scores)
-    # If all assets are overheated, keep budget as reserve cash (dry powder)
-    investable_ratio = 1.0
-    avg_temp_all = float(np.mean([h.get("metrics", {}).get("temperature", 50.0) for h in enriched_holdings]))
-    if avg_temp_all >= 78:
-        investable_ratio = 0.4
-    elif avg_temp_all >= 70:
-        investable_ratio = 0.7
+    score_sum = sum(r["score"] for r in raw_rows)
+    avg_temp_all = float(np.mean(ready_temps)) if ready_temps else 50.0
+    investable_ratio = 0.4 if avg_temp_all >= 78 else (0.7 if avg_temp_all >= 70 else 1.0)
+    # Cap allocatable budget in clean ¥10 units so total NEVER exceeds budget
+    max_units = int(math.floor((budget * investable_ratio) / 10.0))
 
-    allocatable_budget = round(budget * investable_ratio, 2)
+    # Compute per-item hard cap in ¥10 units (enforces POST-investment single-sector weight cap!)
+    # If x is added to high-vol sector with current amount c, and total added is T <= max_units*10,
+    # worst-case post-investment weight when only this sector receives funds is (c + x) / (total_value + x) <= cap_ratio
+    # => x <= (cap_ratio * total_value - c) / (1 - cap_ratio), and also bounded against full post_total.
+    cap_ratio = max(0.05, min(0.95, max_sector_weight / 100.0))
+    cap_units_list: list[int | None] = []
+    for r in raw_rows:
+        h = r["h"]
+        if r["score"] <= 0:
+            cap_units_list.append(0)
+            continue
+        if h.get("category") in HIGH_VOLATILITY_CATEGORIES:
+            curr_amt = max(0.0, float(h.get("current_amount", 0.0)))
+            # Check strict post-investment cap even if remaining budget stays as reserve cash
+            max_add_strict = (cap_ratio * total_value - curr_amt) / max(1e-6, 1.0 - cap_ratio)
+            cap_u = max(0, int(math.floor(max_add_strict / 10.0)))
+            cap_units_list.append(cap_u)
+        else:
+            cap_units_list.append(None)
+
+    # Iterative water-filling largest-remainder allocation in ¥10 steps
+    alloc_units: list[int] = [0] * len(raw_rows)
+    remaining_units = max_units
+    active = {i for i, r in enumerate(raw_rows) if r["score"] > 0 and (cap_units_list[i] is None or cap_units_list[i] > 0)}
+
+    while remaining_units > 0 and active:
+        active_score_sum = sum(raw_rows[i]["score"] for i in active)
+        if active_score_sum <= 0:
+            break
+        exact = {i: (raw_rows[i]["score"] / active_score_sum) * remaining_units for i in active}
+        capped_this_round = False
+        for i in list(active):
+            cap_u = cap_units_list[i]
+            if cap_u is not None and alloc_units[i] + exact[i] >= cap_u:
+                add_u = max(0, cap_u - alloc_units[i])
+                alloc_units[i] += add_u
+                remaining_units -= add_u
+                active.remove(i)
+                capped_this_round = True
+        if capped_this_round:
+            continue
+
+        # No active item hits its cap: allocate floors + largest remainder and finish
+        floors = {i: int(math.floor(exact[i])) for i in active}
+        for i, fl in floors.items():
+            alloc_units[i] += fl
+            remaining_units -= fl
+        order = sorted(
+            active,
+            key=lambda i: (exact[i] - floors[i], raw_rows[i]["score"]),
+            reverse=True,
+        )
+        for i in order:
+            if remaining_units <= 0:
+                break
+            cap_u = cap_units_list[i]
+            if cap_u is None or alloc_units[i] < cap_u:
+                alloc_units[i] += 1
+                remaining_units -= 1
+        break
+
     items: list[dict[str, Any]] = []
     allocated_total = 0.0
-
-    for h, sc, action, reason, curr_w, target_w in raw_scores:
-        if score_sum > 0 and sc > 0:
-            amt = round((sc / score_sum) * allocatable_budget / 10.0) * 10.0  # round to clean ¥10
-        else:
-            amt = 0.0
+    for idx, r in enumerate(raw_rows):
+        amt = float(alloc_units[idx] * 10)
         allocated_total += amt
+        h = r["h"]
+        action = r["action"]
+        reason = r["reason"]
+        cap_u = cap_units_list[idx]
+        if cap_u is not None and r["score"] > 0 and alloc_units[idx] == cap_u:
+            if amt == 0:
+                action = "单行业触顶暂缓"
+                reason = f"投后占比将超新手安全护栏（≤{max_sector_weight:.0f}%），本期暂缓加仓，余额留给稳健资产或保留现金。"
+            else:
+                reason = f"受单行业投后仓位护栏（≤{max_sector_weight:.0f}%）限制，本期上限买入 ¥{amt:,.0f}，避免重仓单一赛道。"
         items.append(
             {
                 "fund_code": h["fund_code"],
                 "fund_name": h["fund_name"],
                 "category": h["category"],
-                "current_weight_pct": curr_w,
-                "target_weight_pct": target_w,
-                "drift_pct": round(curr_w - target_w, 1),
-                "temperature": h.get("metrics", {}).get("temperature", 50.0),
+                "mapping_status": h.get("mapping_status", "confirmed"),
+                "current_weight_pct": r["curr_w"],
+                "target_weight_pct": r["target_w"],
+                "drift_pct": round(r["curr_w"] - r["target_w"], 1),
+                "temperature": r["temp"],
                 "suggested_amount": round(amt, 2),
                 "action": action,
                 "reason": reason,
@@ -482,7 +666,7 @@ def generate_dca_action_plan(
     reserve_cash = round(max(0.0, budget - allocated_total), 2)
     summary = (
         f"本期预算 ¥{budget:,.0f}：建议在支付宝执行买入 ¥{allocated_total:,.0f}"
-        + (f"，保留 ¥{reserve_cash:,.0f} 现金等待低估机会。" if reserve_cash >= 10 else "，全部按低估优先原则分配完毕。")
+        + (f"，保留 ¥{reserve_cash:,.0f} 现金等待低位机会。" if reserve_cash >= 10 else "，全部按低位优先与风控护栏分配完毕。")
     )
     return {
         "budget": budget,
@@ -500,11 +684,12 @@ def compute_correlation_and_risk_parity(
     holdings: list[dict[str, Any]],
     etf_histories: dict[str, list[dict[str, Any]]],
 ) -> dict[str, Any]:
-    """Compute pairwise return correlation matrix and inverse-volatility risk-parity reference weights."""
     series_map: dict[str, dict[str, float]] = {}
     labels: list[dict[str, str]] = []
 
     for h in holdings:
+        if h.get("mapping_status") == "unmapped" or not h.get("etf_code"):
+            continue
         hist = etf_histories.get(h["etf_code"], [])
         if len(hist) < 25:
             continue
@@ -527,10 +712,8 @@ def compute_correlation_and_risk_parity(
         ret_matrix.append(rets)
 
     mat = np.array(ret_matrix)
-    corr = np.corrcoef(mat)
-    corr = np.nan_to_num(corr, nan=0.0)
+    corr = np.nan_to_num(np.corrcoef(mat), nan=0.0)
 
-    # Inverse-volatility risk parity weights
     vols = np.std(mat, axis=1)
     inv_vol = np.where(vols > 1e-6, 1.0 / vols, 0.0)
     inv_sum = float(np.sum(inv_vol))
@@ -558,7 +741,7 @@ def compute_correlation_and_risk_parity(
 
 
 # ----------------------------------------------------------------------
-# 6. Financial News Bullish/Bearish Sentiment & Category Matcher
+# 6. Financial News Sentiment & Category Matcher
 # ----------------------------------------------------------------------
 BULLISH_KEYWORDS = [
     "降息", "降准", "增持", "回购", "汇金", "入市", "利好", "超预期", "大涨", "净流入",
@@ -576,7 +759,7 @@ CATEGORY_KEYWORDS = {
     "A股宽基": ["A股", "沪深300", "上证", "深证", "创业板", "科创", "汇金", "证监会", "央行", "降准", "宽基", "国资", "中证"],
     "红利稳健": ["红利", "高股息", "分红", "央企", "国企", "电力", "煤炭", "银行", "公用事业"],
     "海外QDII": ["美联储", "纳斯达克", "纳指", "标普", "美股", "英伟达", "苹果", "微软", "港股", "恒生", "恒科", "腾讯", "阿里", "非农", "CPI"],
-    "行业主题": ["芯片", "半导体", "人工智能", "AI", "算力", "医药", "创新药", "白酒", "消费", "新能源", "汽车", "机器人", "军工"],
+    "行业主题": ["芯片", "半导体", "人工智能", "AI", "算力", "医药", "创新药", "白酒", "消费", "新能源", "汽车", "机器人", "军工", "有色"],
     "黄金商品": ["黄金", "金价", "COMEX", "贵金属", "避险", "美联储", "美元", "地缘", "央行购金"],
     "固收债基": ["国债", "债市", "债券", "收益率", "利率", "LPR", "MLF", "降息", "降准", "央行", "逆回购"],
 }
@@ -586,7 +769,6 @@ def classify_news_items(
     raw_items: list[dict[str, Any]],
     user_categories: set[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Tag financial news with bullish/bearish/neutral sentiment and matched ETF categories."""
     enriched: list[dict[str, Any]] = []
     for idx, item in enumerate(raw_items):
         text = f"{item.get('title', '')} {item.get('content', '')}"
@@ -595,25 +777,17 @@ def classify_news_items(
 
         score = len(bull_hits) - len(bear_hits)
         if score > 0:
-            sentiment = "bullish"
-            sentiment_label = "利好"
+            sentiment, sentiment_label = "bullish", "利好"
         elif score < 0:
-            sentiment = "bearish"
-            sentiment_label = "利空"
+            sentiment, sentiment_label = "bearish", "利空"
         else:
-            sentiment = "neutral"
-            sentiment_label = "中性"
+            sentiment, sentiment_label = "neutral", "中性"
 
-        matched_cats = [
-            cat for cat, kws in CATEGORY_KEYWORDS.items() if any(kw in text for kw in kws)
-        ]
+        matched_cats = [cat for cat, kws in CATEGORY_KEYWORDS.items() if any(kw in text for kw in kws)]
         if not matched_cats:
             matched_cats = ["宏观综合"]
 
-        relates_to_portfolio = bool(
-            user_categories and any(c in user_categories for c in matched_cats)
-        )
-
+        relates_to_portfolio = bool(user_categories and any(c in user_categories for c in matched_cats))
         enriched.append(
             {
                 "id": f"news-{idx}-{abs(hash(item.get('title', ''))) % 100000}",
@@ -634,16 +808,15 @@ def classify_news_items(
 
 
 # ----------------------------------------------------------------------
-# 7. Alipay 15:00 cutoff / 14:30 decision window helper
+# 7. Alipay 15:00 cutoff / 14:30 decision window & 7-day fee check
 # ----------------------------------------------------------------------
 def get_alipay_trading_window(now: datetime | None = None) -> dict[str, Any]:
-    """Compute Alipay off-market ETF daily 15:00 cutoff status and 14:30 decision window reminder."""
     dt = now or datetime.now()
-    weekday = dt.weekday()  # 0=Mon .. 6=Sun
+    weekday = dt.weekday()
     is_weekend = weekday >= 5
     minutes_now = dt.hour * 60 + dt.minute
-    cutoff_min = 15 * 60  # 15:00
-    window_start = 14 * 60 + 30  # 14:30
+    cutoff_min = 15 * 60
+    window_start = 14 * 60 + 30
     market_open = 9 * 60 + 30
 
     if is_weekend:
@@ -690,10 +863,23 @@ def get_alipay_trading_window(now: datetime | None = None) -> dict[str, Any]:
     }
 
 
+def has_recent_7d_buy(transactions: list[dict[str, Any]], today: date | None = None) -> bool:
+    ref = today or date.today()
+    for tx in transactions:
+        if tx.get("tx_type") != "buy":
+            continue
+        try:
+            td = date.fromisoformat(str(tx.get("tx_date", ""))[:10])
+            if 0 <= (ref - td).days < 7:
+                return True
+        except ValueError:
+            continue
+    return False
+
+
 def apply_template_weights_to_holdings(
     holdings: list[dict[str, Any]], template_key: str
 ) -> dict[str, float]:
-    """Distribute a preset template's category weights across the user's current holdings."""
     tpl = PORTFOLIO_TEMPLATES.get(template_key)
     if not tpl or not holdings:
         return {}

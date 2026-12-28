@@ -19,13 +19,21 @@ import { PlanPortfolioPage } from './components/PlanPortfolioPage'
 import { NewsPage } from './components/NewsPage'
 import { AICopilotPage } from './components/AICopilotPage'
 
-const NAV_ITEMS: { id: NavTab; label: string; icon: typeof Compass; subtitle: string }[] = [
-  { id: 'overview', label: '总览罗盘', icon: Compass, subtitle: '资产体检、XIRR 与本期操作清单' },
-  { id: 'watchlist', label: '实时盯盘', icon: Activity, subtitle: '场内 ETF 实时估算与分时曲线' },
-  { id: 'radar', label: '主力与时机雷达', icon: Radar, subtitle: '国家队宽基放量侦测与估值温度' },
-  { id: 'plan', label: '持仓与复利计划', icon: PieChart, subtitle: '支付宝账本、经典配比与再平衡' },
-  { id: 'news', label: '利好 / 利空资讯', icon: Newspaper, subtitle: '实时财经快讯情绪识别与持仓降噪' },
-  { id: 'ai', label: 'AI 复盘与设置', icon: Sparkles, subtitle: '多模型 API 接入、复盘与反方风控' },
+interface NavItemDef {
+  id: NavTab
+  label: string
+  icon: typeof Compass
+  subtitle: string
+  group: 'core' | 'advanced'
+}
+
+const NAV_ITEMS: NavItemDef[] = [
+  { id: 'overview', label: '总览罗盘', icon: Compass, subtitle: '资产体检、XIRR 与本期操作清单', group: 'core' },
+  { id: 'watchlist', label: '实时盯盘', icon: Activity, subtitle: '14:30 尾盘决策窗口与场内分时参考', group: 'core' },
+  { id: 'plan', label: '持仓与定投', icon: PieChart, subtitle: '支付宝账本、全市场基金录入与配比计划', group: 'core' },
+  { id: 'radar', label: '主力与时机雷达', icon: Radar, subtitle: '国家队宽基放量侦测与 3 年水位体检', group: 'advanced' },
+  { id: 'news', label: '利好 / 利空资讯', icon: Newspaper, subtitle: '实时财经快讯情绪识别与持仓降噪', group: 'advanced' },
+  { id: 'ai', label: 'AI 复盘与设置', icon: Sparkles, subtitle: '多模型 API 接入、复盘与反方风控', group: 'advanced' },
 ]
 
 export function App() {
@@ -73,18 +81,21 @@ export function App() {
   }, [])
 
   const currentNav = NAV_ITEMS.find((n) => n.id === activeTab) || NAV_ITEMS[0]
+  const coreNav = NAV_ITEMS.filter((n) => n.group === 'core')
+  const advNav = NAV_ITEMS.filter((n) => n.group === 'advanced')
+  const freshness = dashboard?.data_freshness
 
   return (
     <div className="min-h-screen flex flex-col lg:flex-row">
-      {/* Desktop Quiet Left Sidebar */}
+      {/* Desktop Two-Tier Quiet Sidebar */}
       <aside
-        className="hidden lg:flex lg:flex-col lg:w-[236px] shrink-0 px-4 py-6 sticky top-0 h-screen"
+        className="hidden lg:flex lg:flex-col lg:w-[238px] shrink-0 px-4 py-5 sticky top-0 h-screen"
         style={{
           backgroundColor: 'var(--bg-surface)',
           borderRight: '1px solid var(--border-hairline)',
         }}
       >
-        <div className="px-2 pb-6">
+        <div className="px-2 pb-5">
           <div className="flex items-center gap-2.5">
             <div
               className="w-8 h-8 rounded-lg flex items-center justify-center shrink-0"
@@ -95,28 +106,54 @@ export function App() {
             <div>
               <div className="text-base font-semibold tracking-tight leading-tight">复利罗盘</div>
               <div className="text-xs" style={{ color: 'var(--text-muted)' }}>
-                支付宝场外 ETF 工作台
+                支付宝场外 ETF 桌面端
               </div>
             </div>
           </div>
         </div>
 
-        <nav className="space-y-1 flex-1" aria-label="主导航">
-          {NAV_ITEMS.map((item) => {
-            const Icon = item.icon
-            return (
-              <button
-                key={item.id}
-                type="button"
-                data-active={activeTab === item.id}
-                onClick={() => setActiveTab(item.id)}
-                className="nav-item"
-              >
-                <Icon size={16} />
-                <span>{item.label}</span>
-              </button>
-            )
-          })}
+        <nav className="flex-1 space-y-4 overflow-y-auto" aria-label="主导航">
+          <div className="space-y-1">
+            <div className="px-3 pb-1 text-xs font-medium" style={{ color: 'var(--text-muted)' }}>
+              日常必看
+            </div>
+            {coreNav.map((item) => {
+              const Icon = item.icon
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  data-active={activeTab === item.id}
+                  onClick={() => setActiveTab(item.id)}
+                  className="nav-item"
+                >
+                  <Icon size={16} />
+                  <span>{item.label}</span>
+                </button>
+              )
+            })}
+          </div>
+
+          <div className="pt-3 space-y-1" style={{ borderTop: '1px solid var(--border-hairline)' }}>
+            <div className="px-3 pb-1 text-xs font-medium" style={{ color: 'var(--text-muted)' }}>
+              进阶参考
+            </div>
+            {advNav.map((item) => {
+              const Icon = item.icon
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  data-active={activeTab === item.id}
+                  onClick={() => setActiveTab(item.id)}
+                  className="nav-item"
+                >
+                  <Icon size={16} />
+                  <span>{item.label}</span>
+                </button>
+              )
+            })}
+          </div>
         </nav>
 
         <div
@@ -128,13 +165,21 @@ export function App() {
             onClick={() => applyTheme(theme === 'light' ? 'dark' : 'light')}
             className="btn-secondary w-full px-3 py-1.5 text-xs inline-flex items-center justify-center gap-1.5"
           >
-            {theme === 'light' ? <Moon size={13} className="pointer-events-none" /> : <Sun size={13} className="pointer-events-none" />}
-            <span className="pointer-events-none">{theme === 'light' ? '切换墨石暗夜' : '切换私行瓷白'}</span>
+            {theme === 'light' ? (
+              <Moon size={13} className="pointer-events-none" />
+            ) : (
+              <Sun size={13} className="pointer-events-none" />
+            )}
+            <span className="pointer-events-none">
+              {theme === 'light' ? '切换墨石暗夜' : '切换私行瓷白'}
+            </span>
           </button>
           <div>全本地 SQLite 私有存储</div>
-          <div className="num">
-            更新于 {dashboard?.summary.updated_at?.slice(11, 19) || '--:--:--'}
-          </div>
+          {freshness && (
+            <div className="num">
+              历史截至 {freshness.latest_history_date}
+            </div>
+          )}
         </div>
       </aside>
 
@@ -142,7 +187,7 @@ export function App() {
       <div className="flex-1 min-w-0 flex flex-col">
         {/* Compact Top Header */}
         <header
-          className="sticky top-0 z-20 px-4 lg:px-8 py-3.5"
+          className="sticky top-0 z-20 px-4 lg:px-8 py-3"
           style={{
             backgroundColor: 'var(--bg-canvas)',
             borderBottom: '1px solid var(--border-hairline)',
@@ -166,10 +211,25 @@ export function App() {
               </div>
             </div>
 
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              {freshness && (
+                <div
+                  className="hidden sm:flex items-center gap-1.5 text-xs px-2.5 py-1.5 rounded-lg num"
+                  style={{
+                    backgroundColor: freshness.is_live ? 'var(--accent-soft)' : 'var(--warn-soft)',
+                    color: freshness.is_live ? 'var(--accent)' : 'var(--warn)',
+                  }}
+                  title={`行情来源：${freshness.source_label}；历史日K截至：${freshness.latest_history_date}`}
+                >
+                  <span>{freshness.source_label}</span>
+                  <span>·</span>
+                  <span>{freshness.latest_quote_time.slice(5)}</span>
+                </div>
+              )}
+
               {dashboard?.trading_window && (
                 <div
-                  className="hidden md:block text-xs px-3 py-1.5 rounded-lg"
+                  className="hidden xl:block text-xs px-3 py-1.5 rounded-lg"
                   style={{
                     backgroundColor: dashboard.trading_window.is_decision_window
                       ? 'var(--up-soft)'
@@ -190,8 +250,10 @@ export function App() {
                 className="btn-secondary px-3 py-1.5 text-xs inline-flex items-center gap-1.5"
                 title="强制同步实时行情"
               >
-                <RefreshCw size={13} />
-                <span className="hidden sm:inline">{refreshing ? '同步中' : '同步行情'}</span>
+                <RefreshCw size={13} className="pointer-events-none" />
+                <span className="hidden sm:inline pointer-events-none">
+                  {refreshing ? '同步中' : '同步行情'}
+                </span>
               </button>
 
               <div
@@ -232,9 +294,12 @@ export function App() {
             </div>
           </div>
 
-          {/* Mobile horizontal navigation bar */}
-          <nav className="lg:hidden flex items-center gap-1.5 overflow-x-auto no-scrollbar pt-3 pb-0.5" aria-label="移动端导航">
-            {NAV_ITEMS.map((item) => {
+          {/* Compact window horizontal nav with visual core vs advanced separator */}
+          <nav
+            className="lg:hidden flex items-center gap-1.5 overflow-x-auto no-scrollbar pt-3 pb-0.5"
+            aria-label="移动端导航"
+          >
+            {coreNav.map((item) => {
               const active = activeTab === item.id
               return (
                 <button
@@ -245,6 +310,28 @@ export function App() {
                   style={{
                     backgroundColor: active ? 'var(--accent-soft)' : 'var(--bg-surface)',
                     color: active ? 'var(--accent)' : 'var(--text-secondary)',
+                  }}
+                >
+                  {item.label}
+                </button>
+              )
+            })}
+            <span
+              className="w-px h-4 mx-1 shrink-0"
+              style={{ backgroundColor: 'var(--border-strong)' }}
+              aria-hidden="true"
+            />
+            {advNav.map((item) => {
+              const active = activeTab === item.id
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setActiveTab(item.id)}
+                  className="px-3 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap border-0 cursor-pointer shrink-0"
+                  style={{
+                    backgroundColor: active ? 'var(--accent-soft)' : 'transparent',
+                    color: active ? 'var(--accent)' : 'var(--text-muted)',
                   }}
                 >
                   {item.label}
@@ -268,9 +355,9 @@ export function App() {
 
             {loading && !dashboard ? (
               <div className="surface-panel p-12 text-center space-y-2">
-                <div className="text-base font-medium">正在初始化复利罗盘与实时市场数据...</div>
+                <div className="text-base font-medium">正在初始化复利罗盘与近 3 年市场数据...</div>
                 <div className="text-xs" style={{ color: 'var(--text-muted)' }}>
-                  首次启动会同步历史行情到本地 SQLite 缓存，后续打开将瞬间响应
+                  首次启动会直连同步全量基金名录与 3 年行情到本地 SQLite 缓存，后续打开瞬间响应
                 </div>
               </div>
             ) : dashboard ? (

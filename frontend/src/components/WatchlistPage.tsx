@@ -26,9 +26,12 @@ export function WatchlistPage({ theme }: Props) {
       const res = await api.getWatchlist(force)
       setData(res)
       if (res.items.length > 0 && !initializedRef.current) {
-        initializedRef.current = true
-        setSelectedSymbol(res.items[0].etf_symbol)
-        setSelectedName(`${res.items[0].fund_name}（对应 ${res.items[0].etf_name}）`)
+        const firstMapped = res.items.find((it) => it.etf_symbol)
+        if (firstMapped) {
+          initializedRef.current = true
+          setSelectedSymbol(firstMapped.etf_symbol)
+          setSelectedName(`${firstMapped.fund_name}（对应 ${firstMapped.etf_name}）`)
+        }
       }
     } finally {
       setLoading(false)
@@ -260,12 +263,12 @@ export function WatchlistPage({ theme }: Props) {
           <table className="w-full text-left border-collapse">
             <thead>
               <tr className="text-sm" style={{ color: 'var(--text-muted)', borderBottom: '1px solid var(--border-hairline)' }}>
-                <th className="py-2.5 pr-3 font-medium">支付宝场外基金</th>
-                <th className="py-2.5 px-3 font-medium">映射场内 ETF</th>
-                <th className="py-2.5 px-3 font-medium text-right">场内现价 / 涨跌</th>
-                <th className="py-2.5 px-3 font-medium text-right">场外预估今日盈亏</th>
-                <th className="py-2.5 px-3 font-medium">估值温度与状态</th>
-                <th className="py-2.5 pl-3 font-medium">盘中提醒</th>
+                <th className="py-2.5 pr-3 font-medium whitespace-nowrap">支付宝场外基金</th>
+                <th className="py-2.5 px-3 font-medium whitespace-nowrap">映射场内 ETF</th>
+                <th className="py-2.5 px-3 font-medium text-right whitespace-nowrap">场内现价 / 涨跌</th>
+                <th className="py-2.5 px-3 font-medium text-right whitespace-nowrap">预估今日盈亏</th>
+                <th className="py-2.5 px-3 font-medium whitespace-nowrap">近3年水温</th>
+                <th className="py-2.5 pl-3 font-medium whitespace-nowrap">盘中提醒</th>
               </tr>
             </thead>
             <tbody>
@@ -277,11 +280,12 @@ export function WatchlistPage({ theme }: Props) {
                   <tr
                     key={item.fund_code}
                     onClick={() => {
+                      if (!item.etf_symbol) return
                       setSelectedSymbol(item.etf_symbol)
                       setSelectedName(`${item.fund_name}（对应 ${item.etf_name}）`)
                     }}
-                    className="table-row text-sm cursor-pointer"
-                    style={isSelected ? { backgroundColor: 'var(--accent-soft)' } : undefined}
+                    className={`table-row text-sm ${item.etf_symbol ? 'cursor-pointer' : ''}`}
+                    style={isSelected && item.etf_symbol ? { backgroundColor: 'var(--accent-soft)' } : undefined}
                   >
                     <td className="py-3 pr-3">
                       <div className="font-medium">{item.fund_name}</div>
@@ -311,7 +315,7 @@ export function WatchlistPage({ theme }: Props) {
                     </td>
                     <td className="py-3 px-3 whitespace-nowrap">
                       <div className="num text-xs mb-1" style={{ color: 'var(--text-secondary)' }}>
-                        温度 {item.temperature}°
+                        {item.temperature !== null ? `水温 ${item.temperature}°` : '待确认关联'}
                       </div>
                       <span
                         className="inline-block px-2 py-0.5 rounded text-xs font-medium"

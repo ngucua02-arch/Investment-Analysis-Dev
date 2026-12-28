@@ -9,6 +9,14 @@ export interface TradingWindow {
   is_trading_hours: boolean
 }
 
+export interface DataFreshness {
+  is_live: boolean
+  source_label: string
+  latest_quote_time: string
+  latest_history_date: string
+  unmapped_count: number
+}
+
 export interface LiveQuote {
   symbol: string
   name: string
@@ -28,10 +36,22 @@ export interface LiveQuote {
   fetched_at: string
 }
 
+export interface MetricsAudit {
+  basis_label: string
+  history_start: string
+  history_end: string
+  history_days: number
+  min_price: number
+  max_price: number
+  price_percentile: number | null
+  quote_source: string
+}
+
 export interface ETFMetrics {
+  data_ready: boolean
   latest_price: number
   change_pct: number
-  temperature: number
+  temperature: number | null
   temp_zone: string
   ma20_bias_pct: number
   ma60_bias_pct: number
@@ -41,10 +61,11 @@ export interface ETFMetrics {
   volatility_60d_pct: number
   sharpe_1y: number
   volume_ratio_20d: number
-  timing_score: number
+  timing_score: number | null
   signal_label: string
   signal_tone: 'opportunity' | 'good' | 'neutral' | 'caution' | 'risk'
   beginner_advice: string
+  audit: MetricsAudit
 }
 
 export interface EnrichedHolding {
@@ -59,6 +80,9 @@ export interface EnrichedHolding {
   index_code: string
   index_name: string
   is_qdii: boolean
+  mapping_status: 'confirmed' | 'inferred' | 'manual' | 'unmapped'
+  version: number
+  has_7d_fee_risk: boolean
   cost_amount: number
   current_amount: number
   shares: number
@@ -82,10 +106,11 @@ export interface ActionPlanItem {
   fund_code: string
   fund_name: string
   category: string
+  mapping_status: string
   current_weight_pct: number
   target_weight_pct: number
   drift_pct: number
-  temperature: number
+  temperature: number | null
   suggested_amount: number
   action: string
   reason: string
@@ -115,6 +140,7 @@ export interface PlanConfig {
   valuation_boost_low: number
   valuation_cut_high: number
   stop_profit_pct: number
+  max_sector_weight_pct: number
 }
 
 export interface DashboardData {
@@ -126,13 +152,14 @@ export interface DashboardData {
     today_est_profit: number
     today_est_pct: number
     xirr_pct: number | null
-    avg_temperature: number
+    avg_temperature: number | null
     weighted_max_drawdown_pct: number
     health_score: number
     holding_count: number
     has_demo_data: boolean
     updated_at: string
   }
+  data_freshness: DataFreshness
   trading_window: TradingWindow
   category_breakdown: { category: string; amount: number; weight_pct: number }[]
   holdings: EnrichedHolding[]
@@ -145,15 +172,17 @@ export interface WatchlistItem {
   fund_code: string
   fund_name: string
   category: string
+  mapping_status: string
   etf_code: string
   etf_symbol: string
   etf_name: string
   is_qdii: boolean
+  has_7d_fee_risk: boolean
   current_amount: number
   today_est_pct: number
   today_est_profit: number
   live_quote: LiveQuote | null
-  temperature: number
+  temperature: number | null
   signal_label: string
   signal_tone: string
   alert_text: string
@@ -162,6 +191,7 @@ export interface WatchlistItem {
 
 export interface WatchlistData {
   trading_window: TradingWindow
+  data_freshness: DataFreshness
   summary: DashboardData['summary']
   items: WatchlistItem[]
   alerts: { fund_name: string; text: string; tone: string }[]
@@ -192,6 +222,7 @@ export interface BroadETFStatus {
 }
 
 export interface RadarData {
+  data_freshness: DataFreshness
   smart_money: {
     radar_score: number
     verdict: string
@@ -218,6 +249,7 @@ export interface RadarData {
     fund_code: string
     fund_name: string
     category: string
+    mapping_status: string
     etf_code: string
     is_qdii: boolean
     metrics: ETFMetrics
@@ -256,6 +288,8 @@ export interface CatalogItem {
   index_code: string
   index_name: string
   is_qdii: boolean
+  mapping_status?: string
+  official_fund_type?: string
   tencent_symbol?: string
 }
 

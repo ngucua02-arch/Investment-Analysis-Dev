@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
-import { Sparkles, ShieldAlert, KeyRound, CheckCircle2, XCircle } from 'lucide-react'
-import { api } from '../api'
-import type { AIConfigView, AIPreset, DashboardData } from '../types'
+import { Sparkles, ShieldAlert, KeyRound, CheckCircle2, XCircle, SearchCheck } from 'lucide-react'
+import { api, fmtPct } from '../api'
+import type { AIConfigView, AIPreset, DashboardData, SectorHotItem } from '../types'
 
 interface Props {
   data: DashboardData
@@ -17,6 +17,15 @@ export function AICopilotPage({ data }: Props) {
   const [saving, setSaving] = useState(false)
   const [testResult, setTestResult] = useState<{ ok: boolean; message: string } | null>(null)
   const [testing, setTesting] = useState(false)
+
+  // V3 Influencer / Broker Opinion Verifier
+  const [opinionText, setOpinionText] = useState('')
+  const [verifyLoading, setVerifyLoading] = useState(false)
+  const [verifyResult, setVerifyResult] = useState<{
+    mode: string
+    matched_sectors: SectorHotItem[]
+    content: string
+  } | null>(null)
 
   // Copilot action states
   const [reviewLoading, setReviewLoading] = useState(false)
@@ -59,12 +68,7 @@ export function AICopilotPage({ data }: Props) {
     setSaving(true)
     setTestResult(null)
     try {
-      await api.saveAIConfig({
-        provider,
-        base_url: baseUrl,
-        model,
-        api_key: apiKey,
-      })
+      await api.saveAIConfig({ provider, base_url: baseUrl, model, api_key: apiKey })
       const refreshed = await api.getAIConfig()
       setConfig(refreshed.config)
       setApiKey('')
@@ -83,6 +87,18 @@ export function AICopilotPage({ data }: Props) {
       setTestResult(res)
     } finally {
       setTesting(false)
+    }
+  }
+
+  const handleVerifyOpinion = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!opinionText.trim()) return
+    setVerifyLoading(true)
+    try {
+      const res = await api.verifyOpinion(opinionText)
+      setVerifyResult(res)
+    } finally {
+      setVerifyLoading(false)
     }
   }
 
@@ -114,8 +130,77 @@ export function AICopilotPage({ data }: Props) {
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-      {/* Left 7 cols: AI Copilot Actions */}
+      {/* Left 7 cols: Opinion Verifier + Review + Risk Challenge */}
       <div className="lg:col-span-7 space-y-6">
+        {/* NEW V3: Influencer / Broker Opinion AI Fact-Checker */}
+        <section className="surface-panel p-6 space-y-3.5">
+          <div>
+            <h2 className="text-base font-semibold m-0 flex items-center gap-2">
+              <SearchCheck size={17} style={{ color: 'var(--accent)' }} />
+              大V / 投行研报观点 AI 验真器（防高位接盘照妖镜）
+            </h2>
+            <p className="text-xs mt-1 mb-0" style={{ color: 'var(--text-secondary)' }}>
+              看到高收益大博主晒单、公众号推荐或投行研报？把文字粘贴进来，立刻用本机真实 3 年水温与主力折算放量帮你验真排雷（免 API Key 即可跑客观数据照妖镜）。
+            </p>
+          </div>
+
+          <form onSubmit={handleVerifyOpinion} className="space-y-3">
+            <textarea
+              rows={4}
+              value={opinionText}
+              onChange={(e) => setOpinionText(e.target.value)}
+              placeholder="粘贴大博主观点、实盘调仓或研报摘要，例如：某某大V说半导体设备和机器人开启主升浪，同时红利低波稳稳收息，建议重仓上车..."
+              className="input-field w-full resize-y text-sm"
+              required
+            />
+            <button type="submit" disabled={verifyLoading} className="btn-primary px-4 py-2 text-sm">
+              {verifyLoading ? '交叉验真中...' : '立刻客观验真排雷'}
+            </button>
+          </form>
+
+          {verifyResult && (
+            <div className="space-y-3 pt-1">
+              {verifyResult.matched_sectors.length > 0 && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  {verifyResult.matched_sectors.map((m) => {
+                    const isHot = m.temperature !== null && m.temperature >= 75
+                    return (
+                      <div
+                        key={m.etf_code}
+                        className="p-3 rounded-lg text-xs"
+                        style={{
+                          backgroundColor: isHot ? 'var(--up-soft)' : 'var(--bg-subtle)',
+                          border: isHot ? '1px solid var(--up)' : '1px solid var(--border-hairline)',
+                        }}
+                      >
+                        <div className="flex justify-between font-semibold">
+                          <span>
+                            {m.sector}（支付宝 {m.alipay_code}）
+                          </span>
+                          <span style={{ color: isHot ? 'var(--up)' : 'var(--accent)' }}>{m.risk_flag}</span>
+                        </div>
+                        <div className="num mt-1" style={{ color: 'var(--text-secondary)' }}>
+                          3年水温 {m.temperature ?? '--'}° · 5日 {fmtPct(m.return_5d_pct)} · 放量 {m.volume_ratio}x
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
+              )}
+              <div
+                className="p-4 rounded-xl text-sm whitespace-pre-wrap leading-relaxed"
+                style={{
+                  backgroundColor: 'var(--bg-elevated)',
+                  border: '1px solid var(--border-hairline)',
+                  color: 'var(--text-primary)',
+                }}
+              >
+                {verifyResult.content}
+              </div>
+            </div>
+          )}
+        </section>
+
         {/* Portfolio Review */}
         <section className="surface-panel p-6">
           <div className="flex flex-wrap items-start justify-between gap-3">
@@ -125,14 +210,14 @@ export function AICopilotPage({ data }: Props) {
                 一键组合复盘与风控备忘
               </h2>
               <p className="text-xs mt-1 mb-0" style={{ color: 'var(--text-secondary)' }}>
-                综合持仓盈亏、估值温度、主力宽基雷达与本期定投计划生成 1 分钟可读复盘（未填 API Key 时自动输出免费规则版）。
+                综合持仓盈亏、3 年水温、主力雷达与本期定投计划生成 1 分钟可读复盘（未填 API Key 输出免费规则版）。
               </p>
             </div>
             <button
               type="button"
               onClick={handleGenerateReview}
               disabled={reviewLoading}
-              className="btn-primary px-4 py-2 text-sm"
+              className="btn-secondary px-4 py-2 text-sm"
             >
               {reviewLoading ? '生成中...' : '生成组合复盘'}
             </button>
@@ -159,7 +244,7 @@ export function AICopilotPage({ data }: Props) {
             大额加仓 / 止盈前反方风控体检
           </h2>
           <p className="text-xs mt-1 mb-4" style={{ color: 'var(--text-secondary)' }}>
-            借鉴机构多空辩论机制：准备临时加一笔大钱或赎回前，让风控总监先给你泼一盆冷水、排查风险。
+            准备临时加一笔大钱或赎回前，让风控总监先给你泼一盆冷水、排查潜在亏钱路径。
           </p>
 
           <form onSubmit={handleChallenge} className="grid grid-cols-1 sm:grid-cols-4 gap-3 items-end">
@@ -301,7 +386,7 @@ export function AICopilotPage({ data }: Props) {
 
             <div>
               <label className="block text-xs mb-1" style={{ color: 'var(--text-muted)' }}>
-                API Key {config?.has_api_key ? `（已保存：${config.api_key_masked}，留空则保持不变）` : ''}
+                API Key {config?.has_api_key ? `（已保存：${config.api_key_masked}，留空保持不变）` : ''}
               </label>
               <input
                 type="password"

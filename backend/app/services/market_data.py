@@ -566,5 +566,69 @@ class MarketDataService:
                     results[code] = []
         return results
 
+    # ------------------------------------------------------------------
+    # 8. CSI 300 PE / Dividend Yield + 10Y CGB Yield for Macro ERP Thermometer
+    # ------------------------------------------------------------------
+    def get_csi300_erp_raw(self) -> dict[str, Any]:
+        """Fetch latest official CSI 300 PE & dividend yield (CSIndex direct) + 10Y bond yield reference."""
+        cache_key = "macro_erp_csi300_v1"
+        cached, _ = self.db.get_cache(cache_key, max_age_sec=12 * 3600)
+        if cached:
+            return cached
+
+        pe = 0.0
+        div_yield = 0.0
+        pe_date = ""
+        try:
+            with _bypass_system_proxy():
+                df = ak.index_value_csindex(symbol="000300")
+            if df is not None and not df.empty:
+                last = df.iloc[-1]
+                pe = _safe_float(last.get("市盈率1"))
+                div_yield = _safe_float(last.get("股息率1"))
+                pe_date = str(last.get("日期", ""))[:10]
+        except Exception as exc:
+            logger.warning("ak.index_value_csindex(000300) failed: %s", exc)
+
+        # 10Y China Government Bond yield (fallback to 1.80% benchmark if upstream throttles)
+        bond_10y = 1.80
+        bond_source = "参考基准(10年期国债约1.80%)"
+        if not self._is_em_blocked():
+            try:
+                with _bypass_system_proxy():
+                    bdf = ak.bond_zh_us_yield_em(start_date=(datetime.now() - timedelta(days=30)).strftime("%Y%m%d"))
+                if bdf is not None and not bdf.empty:
+                    for col in bdf.columns:
+                        if "中国国债收益率10年" in str(col):
+                            vals = bdf[col].dropna()
+                            if not vals.empty:
+                                bond_10y = round(float(vals.iloc[-1]), 3)
+                                bond_source = "中债10年期国债官方收益率"
+                            break
+            except Exception as exc:
+                logger.warning("bond_zh_us_yield_em failed: %s", exc)
+
+        if pe > 0:
+            payload = {
+                "csi300_pe": round(pe, 2),
+                "csi300_div_yield_pct": round(div_yield, 2),
+                "bond_10y_yield_pct": round(bond_10y, 2),
+                "pe_date": pe_date,
+                "bond_source": bond_source,
+            }
+            self.db.set_cache(cache_key, payload)
+            return payload
+
+        stale, _ = self.db.get_cache(cache_key, max_age_sec=None)
+        if stale:
+            return stale
+        return {
+            "csi300_pe": 0.0,
+            "csi300_div_yield_pct": 0.0,
+            "bond_10y_yield_pct": round(bond_10y, 2),
+            "pe_date": "",
+            "bond_source": bond_source,
+        }
+
 
 market_service = MarketDataService()

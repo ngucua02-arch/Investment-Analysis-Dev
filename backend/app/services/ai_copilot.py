@@ -245,6 +245,92 @@ class AICopilotService:
         except Exception as exc:
             return {"mode": "error", "content": f"大模型调用失败：{exc}"}
 
+    def verify_influencer_opinion(
+        self,
+        config: dict[str, Any],
+        opinion_text: str,
+        sector_board: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Cross-check influencer/broker opinions against local objective 3Y water-level & volume-surge data."""
+        text = (opinion_text or "").strip()
+        if not text:
+            return {"mode": "rule_fallback", "matched_sectors": [], "content": "请粘贴大博主周报、公众号或投行研报观点后再点击验真。"}
+
+        # Objective matching against our 18-sector real market board
+        matched: list[dict[str, Any]] = []
+        keyword_map = {
+            "沪深300ETF": ["沪深300", "300", "大盘", "蓝筹"],
+            "中证A500ETF": ["A500", "a500"],
+            "创业板ETF": ["创业板", "宁德"],
+            "科创50ETF": ["科创50", "科创板", "硬科技"],
+            "红利低波ETF": ["红利", "高股息", "收息"],
+            "半导体设备ETF": ["半导体设备", "光刻机", "设备"],
+            "半导体ETF": ["半导体", "芯片", "集成电路"],
+            "人工智能ETF": ["人工智能", "AI", "算力", "大模型"],
+            "机器人ETF": ["机器人", "人形"],
+            "证券ETF": ["券商", "证券", "牛市旗手"],
+            "银行ETF": ["银行", "国有大行"],
+            "有色金属ETF": ["有色", "铜", "铝", "资源"],
+            "军工ETF": ["军工", "国防", "航天"],
+            "医药ETF": ["医药", "创新药", "医疗"],
+            "酒ETF": ["白酒", "消费", "茅台"],
+            "恒生科技ETF": ["恒生科技", "恒科", "港股科技", "腾讯", "阿里"],
+            "纳指ETF": ["纳指", "纳斯达克", "美股", "英伟达", "标普"],
+            "黄金ETF": ["黄金", "金价", "贵金属", "避险"],
+        }
+        for row in sector_board:
+            kws = keyword_map.get(row["name"], [row["sector"], row["name"]])
+            if any(k in text for k in kws) or row["alipay_code"] in text or row["etf_code"] in text:
+                temp = row.get("temperature")
+                if temp is not None and temp >= 75:
+                    risk_flag = "高位接盘预警"
+                elif temp is not None and temp <= 35:
+                    risk_flag = "低位性价比高"
+                else:
+                    risk_flag = "中性区间"
+                matched.append({**row, "risk_flag": risk_flag})
+
+        if not self._is_configured(config):
+            if not matched:
+                return {
+                    "mode": "rule_fallback",
+                    "matched_sectors": [],
+                    "content": "### 免费规则验真结果\n未在粘贴文本中识别到常见 ETF 赛道关键词。建议在文本中包含具体板块名称（如沪深300、半导体、红利、纳指、黄金、机器人等），或在右侧填入大模型 API Key 解锁深度自然语言语义拆解。",
+                }
+            lines = ["### 客观数据交叉验真（防高位接盘排雷）"]
+            for m in matched:
+                t_str = f"{m['temperature']}°" if m["temperature"] is not None else "待同步"
+                lines.append(
+                    f"- **{m['sector']}（支付宝参考 `{m['alipay_code']}` {m['alipay_name']}）**：当前3年水温 **{t_str}**（{m['risk_flag']}），近5日涨跌 `{m['return_5d_pct']:+.2f}%`，近20日 `{m['return_20d_pct']:+.2f}%`，折算量比 `{m['volume_ratio']}x`（{m['tag']}）。"
+                )
+            high_risk = [m["sector"] for m in matched if m.get("temperature") is not None and m["temperature"] >= 75]
+            if high_risk:
+                lines.append(f"\n⚠️ **重点排雷提醒**：文中提及的 **{'、'.join(high_risk)}** 当前已处近3年高位区（水温 ≥75°），大博主此时唱多极易让小白买在情绪高点，切忌一把梭哈接盘！")
+            else:
+                lines.append("\n✅ **初步体检结论**：文中提及标的整体未处于极端泡沫水位，但仍请按单行业 ≤15% 护栏分批定投，勿盲目重仓跟单。")
+            lines.append("\n> 填入大模型 API Key 后，还可让 AI 进一步拆解博主逻辑漏洞并给出 0–100 可信度评分。")
+            return {"mode": "rule_fallback", "matched_sectors": matched, "content": "\n".join(lines)}
+
+        fact_block = "\n".join(
+            f"- {m['sector']}({m['etf_code']} / 支付宝{m['alipay_code']}): 3年水温={m['temperature']}°, 1日={m['change_1d_pct']:+.2f}%, 5日={m['return_5d_pct']:+.2f}%, 20日={m['return_20d_pct']:+.2f}%, 盘中折算量比={m['volume_ratio']}x, 状态={m['tag']}"
+            for m in matched
+        ) or "未匹配到具体内置赛道，请结合金融常识判断。"
+
+        system_prompt = (
+            "你是一位极其冷静客观的买方投研总监，专门帮基金小白检验大博主/投行研报的真实含金量，防止小白高位接盘。"
+            "请结合下方本机实时量化事实，按以下 4 点简明输出：\n"
+            "1. **博主/研报核心观点提炼**\n"
+            "2. **客观数据照妖镜（对比 3 年水温、20 日涨幅与放量情况，判断是否已在高位）**\n"
+            "3. **逻辑漏洞与潜在风险**\n"
+            "4. **给小白的最终操作结论（可小额分批 / 放入蹲坑观察池等回调 / 警惕接盘不跟）**"
+        )
+        user_prompt = f"【用户粘贴的大V/研报原文】\n{text[:3000]}\n\n【本机客观量化对照数据】\n{fact_block}"
+        try:
+            reply = self._call_llm(config, system_prompt, user_prompt, temperature=0.25)
+            return {"mode": "llm", "matched_sectors": matched, "content": reply}
+        except Exception as exc:
+            return {"mode": "error", "matched_sectors": matched, "content": f"大模型验真调用失败：{exc}"}
+
     def interpret_news(
         self, config: dict[str, Any], title: str, content: str, user_categories: list[str]
     ) -> dict[str, Any]:

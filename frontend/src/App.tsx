@@ -28,12 +28,12 @@ interface NavItemDef {
 }
 
 const NAV_ITEMS: NavItemDef[] = [
-  { id: 'overview', label: '总览罗盘', icon: Compass, subtitle: '资产体检、XIRR 与本期操作清单', group: 'core' },
-  { id: 'watchlist', label: '实时盯盘', icon: Activity, subtitle: '14:30 尾盘决策窗口与场内分时参考', group: 'core' },
-  { id: 'plan', label: '持仓与定投', icon: PieChart, subtitle: '支付宝账本、全市场基金录入与配比计划', group: 'core' },
-  { id: 'radar', label: '主力与时机雷达', icon: Radar, subtitle: '国家队宽基放量侦测与 3 年水位体检', group: 'advanced' },
-  { id: 'news', label: '利好 / 利空资讯', icon: Newspaper, subtitle: '实时财经快讯情绪识别与持仓降噪', group: 'advanced' },
-  { id: 'ai', label: 'AI 复盘与设置', icon: Sparkles, subtitle: '多模型 API 接入、复盘与反方风控', group: 'advanced' },
+  { id: 'overview', label: '总览罗盘', icon: Compass, subtitle: '资产体检、买入/卖出清单与压力测试', group: 'core' },
+  { id: 'watchlist', label: '实时盯盘', icon: Activity, subtitle: '实时分时联动与自选蹲坑观察池', group: 'core' },
+  { id: 'plan', label: '持仓与计划', icon: PieChart, subtitle: '单只全景体检、历史流水与复利配比', group: 'core' },
+  { id: 'radar', label: '全场资金雷达', icon: Radar, subtitle: '18大赛道主力热榜、国家队放量与股债ERP', group: 'advanced' },
+  { id: 'news', label: '利好 / 利空资讯', icon: Newspaper, subtitle: '实时财经快讯降噪与持仓板块过滤', group: 'advanced' },
+  { id: 'ai', label: 'AI 副驾与验真', icon: Sparkles, subtitle: '大V/研报观点验真、复盘与多模型设置', group: 'advanced' },
 ]
 
 export function App() {
@@ -45,6 +45,7 @@ export function App() {
   const [dashboard, setDashboard] = useState<DashboardData | null>(null)
   const [loading, setLoading] = useState(true)
   const [refreshing, setRefreshing] = useState(false)
+  const [refreshTick, setRefreshTick] = useState(0)
   const [error, setError] = useState('')
 
   const applyTheme = useCallback((next: ThemeMode) => {
@@ -80,6 +81,11 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
+  const handleGlobalSync = () => {
+    loadDashboard(true)
+    setRefreshTick((t) => t + 1)
+  }
+
   const currentNav = NAV_ITEMS.find((n) => n.id === activeTab) || NAV_ITEMS[0]
   const coreNav = NAV_ITEMS.filter((n) => n.group === 'core')
   const advNav = NAV_ITEMS.filter((n) => n.group === 'advanced')
@@ -87,9 +93,9 @@ export function App() {
 
   return (
     <div className="min-h-screen flex flex-col lg:flex-row">
-      {/* Desktop Two-Tier Quiet Sidebar */}
+      {/* Desktop Two-Tier Quiet Sidebar (zero duplicate theme toggle) */}
       <aside
-        className="hidden lg:flex lg:flex-col lg:w-[238px] shrink-0 px-4 py-5 sticky top-0 h-screen"
+        className="hidden lg:flex lg:flex-col lg:w-[236px] shrink-0 px-4 py-5 sticky top-0 h-screen"
         style={{
           backgroundColor: 'var(--bg-surface)',
           borderRight: '1px solid var(--border-hairline)',
@@ -157,35 +163,17 @@ export function App() {
         </nav>
 
         <div
-          className="pt-4 px-2 text-xs space-y-2"
+          className="pt-4 px-2 text-xs space-y-1"
           style={{ borderTop: '1px solid var(--border-hairline)', color: 'var(--text-muted)' }}
         >
-          <button
-            type="button"
-            onClick={() => applyTheme(theme === 'light' ? 'dark' : 'light')}
-            className="btn-secondary w-full px-3 py-1.5 text-xs inline-flex items-center justify-center gap-1.5"
-          >
-            {theme === 'light' ? (
-              <Moon size={13} className="pointer-events-none" />
-            ) : (
-              <Sun size={13} className="pointer-events-none" />
-            )}
-            <span className="pointer-events-none">
-              {theme === 'light' ? '切换墨石暗夜' : '切换私行瓷白'}
-            </span>
-          </button>
           <div>全本地 SQLite 私有存储</div>
-          {freshness && (
-            <div className="num">
-              历史截至 {freshness.latest_history_date}
-            </div>
-          )}
+          {freshness && <div className="num">历史截至 {freshness.latest_history_date}</div>}
         </div>
       </aside>
 
       {/* Main Content Area */}
       <div className="flex-1 min-w-0 flex flex-col">
-        {/* Compact Top Header */}
+        {/* Single Source of Truth Global Status Header */}
         <header
           className="sticky top-0 z-20 px-4 lg:px-8 py-3"
           style={{
@@ -223,7 +211,11 @@ export function App() {
                 >
                   <span>{freshness.source_label}</span>
                   <span>·</span>
-                  <span>{freshness.latest_quote_time.slice(5)}</span>
+                  <span>
+                    {freshness.latest_quote_time.length > 5
+                      ? freshness.latest_quote_time.slice(5)
+                      : freshness.latest_quote_time}
+                  </span>
                 </div>
               )}
 
@@ -245,10 +237,10 @@ export function App() {
 
               <button
                 type="button"
-                onClick={() => loadDashboard(true)}
+                onClick={handleGlobalSync}
                 disabled={refreshing}
                 className="btn-secondary px-3 py-1.5 text-xs inline-flex items-center gap-1.5"
-                title="强制同步实时行情"
+                title="全局同步实时行情与当前页数据"
               >
                 <RefreshCw size={13} className="pointer-events-none" />
                 <span className="hidden sm:inline pointer-events-none">
@@ -294,7 +286,6 @@ export function App() {
             </div>
           </div>
 
-          {/* Compact window horizontal nav with visual core vs advanced separator */}
           <nav
             className="lg:hidden flex items-center gap-1.5 overflow-x-auto no-scrollbar pt-3 pb-0.5"
             aria-label="移动端导航"
@@ -370,8 +361,12 @@ export function App() {
                     onReload={loadDashboard}
                   />
                 )}
-                {activeTab === 'watchlist' && <WatchlistPage theme={theme} />}
-                {activeTab === 'radar' && <RadarPage theme={theme} />}
+                {activeTab === 'watchlist' && (
+                  <WatchlistPage theme={theme} refreshTick={refreshTick} onNavigate={setActiveTab} />
+                )}
+                {activeTab === 'radar' && (
+                  <RadarPage theme={theme} refreshTick={refreshTick} onNavigate={setActiveTab} />
+                )}
                 {activeTab === 'plan' && (
                   <PlanPortfolioPage data={dashboard} theme={theme} onReload={loadDashboard} />
                 )}

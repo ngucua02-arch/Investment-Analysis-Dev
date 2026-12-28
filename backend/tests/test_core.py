@@ -14,11 +14,16 @@ from backend.app.main import create_app
 from backend.app.services.analytics import (
     calculate_xirr,
     classify_news_items,
+    compute_erp_thermometer,
     compute_etf_metrics,
+    compute_market_sector_hotboard,
     compute_smart_money_radar,
+    compute_stress_test,
     generate_dca_action_plan,
+    generate_sell_action_plan,
     get_alipay_trading_window,
     has_recent_7d_buy,
+    intraday_trading_progress,
 )
 
 
@@ -131,6 +136,18 @@ class MockMarketService:
 
     def get_fund_top_holdings(self, fund_code: str) -> list[dict[str, Any]]:
         return [{"stock_code": "600519", "stock_name": "贵州茅台", "weight_pct": 5.2, "quarter": "2026Q3"}]
+
+    def get_etf_history(self, etf_code: str, days: int = 750) -> list[dict[str, Any]]:
+        return self.batch_get_etf_histories([etf_code], days=days).get(etf_code, [])
+
+    def get_csi300_erp_raw(self) -> dict[str, Any]:
+        return {
+            "csi300_pe": 13.99,
+            "csi300_div_yield_pct": 2.96,
+            "bond_10y_yield_pct": 1.80,
+            "pe_date": "2026-12-25",
+            "bond_source": "mock",
+        }
 
 
 def test_xirr_calculation() -> None:
@@ -361,3 +378,196 @@ def test_api_end_to_end_and_patch(tmp_path: Path) -> None:
     assert client.get("/api/radar").status_code == 200
     assert client.get("/api/news").status_code == 200
     assert client.post("/api/ai/review").status_code == 200
+
+
+def test_v3_accounting_sell_proportional_and_backfill(tmp_path: Path) -> None:
+    """Regression tests for V2/V3 accounting P0s: proportional sell, full liquidation rollback, oversell block, backfill rollback guard, concurrency, profile switch & sniper preserve."""
+    import concurrent.futures
+
+    test_db = Database(tmp_path / "acct.db")
+    app = create_app(database=test_db, market=MockMarketService())  # type: ignore[arg-type]
+    client = TestClient(app)
+
+    client.post("/api/holdings", json={"fund_code": "110020", "cost_amount": 10000, "current_amount": 15000, "target_weight": 50})
+    # 1. Partial sell 5000 (1/3 of 15000): remaining cost MUST be ~6666.67, NOT 5000
+    r_sell = client.post(
+        "/api/transactions",
+        json={"fund_code": "110020", "tx_date": "2026-12-28", "tx_type": "sell", "amount": 5000, "sync_holding": True},
+    )
+    assert r_sell.status_code == 200
+    h = r_sell.json()["holding"]
+    assert abs(h["current_amount"] - 10000.0) < 0.01
+    assert abs(h["cost_amount"] - 6666.67) < 0.05
+
+    # 2. Oversell MUST be rejected with 400 — even 1 cent (0.01) over current_amount!
+    r_over = client.post(
+        "/api/transactions",
+        json={"fund_code": "110020", "tx_date": "2026-12-28", "tx_type": "sell", "amount": 10000.01, "sync_holding": True},
+    )
+    assert r_over.status_code == 400
+
+    # 3. Historical backfill with sync_holding=False MUST NOT touch holding, and rollback=true MUST be ignored
+    r_hist = client.post(
+        "/api/transactions",
+        json={"fund_code": "110020", "tx_date": "2025-06-01", "tx_type": "buy", "amount": 4000, "sync_holding": False},
+    )
+    assert r_hist.status_code == 200
+    assert abs(r_hist.json()["holding"]["current_amount"] - 10000.0) < 0.01
+    assert r_hist.json()["transaction"]["synced_holding"] == 0
+
+    hist_id = r_hist.json()["transaction"]["id"]
+    r_del_hist = client.delete(f"/api/transactions/{hist_id}?rollback=true")
+    assert r_del_hist.status_code == 200
+    assert r_del_hist.json()["rolled_back"] is False
+    after_hist_del = test_db.get_holding("110020")
+    assert after_hist_del is not None
+    assert abs(after_hist_del["current_amount"] - 10000.0) < 0.01
+    assert abs(after_hist_del["cost_amount"] - 6666.67) < 0.05
+
+    # 4. Rollback partial sell restores exact 15000 / 10000
+    sell_tx_id = r_sell.json()["transaction"]["id"]
+    r_del = client.delete(f"/api/transactions/{sell_tx_id}?rollback=true")
+    assert r_del.status_code == 200 and r_del.json()["rolled_back"] is True
+    restored = test_db.get_holding("110020")
+    assert restored is not None
+    assert abs(restored["current_amount"] - 15000.0) < 0.01
+    assert abs(restored["cost_amount"] - 10000.0) < 0.01
+
+    # 5. Full liquidation sell (15000) then rollback MUST restore original cost 10000 (NOT 15000!)
+    r_full = client.post(
+        "/api/transactions",
+        json={"fund_code": "110020", "tx_date": "2026-12-28", "tx_type": "sell", "amount": 15000, "sync_holding": True},
+    )
+    assert r_full.status_code == 200
+    assert r_full.json()["holding"]["cost_amount"] == 0.0
+    assert r_full.json()["holding"]["current_amount"] == 0.0
+    full_tx_id = r_full.json()["transaction"]["id"]
+    r_undo_full = client.delete(f"/api/transactions/{full_tx_id}?rollback=true")
+    assert r_undo_full.status_code == 200 and r_undo_full.json()["rolled_back"] is True
+    restored_full = test_db.get_holding("110020")
+    assert restored_full is not None
+    assert abs(restored_full["cost_amount"] - 10000.0) < 0.01
+    assert abs(restored_full["current_amount"] - 15000.0) < 0.01
+
+    # 6. Concurrent buys (100 and 200) MUST both add up (+300), and concurrent duplicate deletes MUST roll back only once
+    def _do_buy(amt: float) -> int:
+        res = test_db.add_transaction_atomic(
+            {"fund_code": "110020", "tx_date": "2026-12-28", "tx_type": "buy", "amount": amt, "shares": 0, "nav": 0, "fee": 0, "notes": ""},
+            sync_holding=True,
+        )
+        assert res is not None
+        return int(res[0]["id"])
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(_do_buy, 100.0)
+        f2 = pool.submit(_do_buy, 200.0)
+        tx1_id, tx2_id = f1.result(), f2.result()
+
+    after_conc_buy = test_db.get_holding("110020")
+    assert after_conc_buy is not None
+    assert abs(after_conc_buy["cost_amount"] - 10300.0) < 0.01
+    assert abs(after_conc_buy["current_amount"] - 15300.0) < 0.01
+
+    # 6b. Rolling back an EARLIER synced tx (non-latest) MUST be rejected with 400
+    older_id, latest_id = min(tx1_id, tx2_id), max(tx1_id, tx2_id)
+    r_mid_undo = client.delete(f"/api/transactions/{older_id}?rollback=true")
+    assert r_mid_undo.status_code == 400
+
+    # 6c. Concurrent duplicate deletes on the latest synced tx MUST roll back only once
+    latest_amt = 200.0 if latest_id == tx2_id else 100.0
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        d1 = pool.submit(test_db.delete_transaction_atomic, latest_id, True)
+        d2 = pool.submit(test_db.delete_transaction_atomic, latest_id, True)
+        res_pair = [d1.result(), d2.result()]
+    assert sorted(res_pair) == [(False, False), (True, True)]
+    after_conc_del = test_db.get_holding("110020")
+    assert after_conc_del is not None
+    expected_cost = round(10300.0 - latest_amt, 2)
+    expected_curr = round(15300.0 - latest_amt, 2)
+    assert abs(after_conc_del["cost_amount"] - expected_cost) < 0.01
+    assert abs(after_conc_del["current_amount"] - expected_curr) < 0.01
+
+    # 6d. Legacy transaction missing cost_delta/curr_delta MUST forbid rollback (400), while plain delete works
+    legacy_tx = test_db.add_transaction(
+        {"fund_code": "110020", "tx_date": "2026-01-01", "tx_type": "sell", "amount": 5000.0, "shares": 0, "nav": 0, "fee": 0, "notes": "legacy"}
+    )
+    r_leg_rb = client.delete(f"/api/transactions/{legacy_tx['id']}?rollback=true")
+    assert r_leg_rb.status_code == 400
+    r_leg_del = client.delete(f"/api/transactions/{legacy_tx['id']}?rollback=false")
+    assert r_leg_del.status_code == 200
+    after_leg = test_db.get_holding("110020")
+    assert after_leg is not None
+    assert abs(after_leg["cost_amount"] - expected_cost) < 0.01
+
+    # 7. Risk profile switch MUST NOT overwrite holding cost/current_amount
+    r_prof = client.post("/api/plan/risk-profile/conservative")
+    assert r_prof.status_code == 200
+    after_prof = test_db.get_holding("110020")
+    assert after_prof is not None
+    assert abs(after_prof["cost_amount"] - expected_cost) < 0.01
+    assert abs(after_prof["current_amount"] - expected_curr) < 0.01
+    assert after_prof["stop_profit_pct"] == 15.0
+
+    # 8. Radar quick-add (preserve_existing=True) MUST NOT overwrite user's custom sniper settings
+    r_s1 = client.post(
+        "/api/watchlist-targets",
+        json={"fund_code": "000216", "target_temp_below": 20, "target_vol_ratio": 3.0, "notes": "keep"},
+    )
+    assert r_s1.status_code == 200
+    r_s2 = client.post(
+        "/api/watchlist-targets",
+        json={"fund_code": "000216", "target_temp_below": 35, "target_vol_ratio": 1.5, "notes": "", "preserve_existing": True},
+    )
+    assert r_s2.status_code == 200 and r_s2.json()["already_exists"] is True
+    kept = r_s2.json()["target"]
+    assert kept["target_temp_below"] == 20.0
+    assert kept["target_vol_ratio"] == 3.0
+    assert kept["notes"] == "keep"
+
+
+def test_v3_intraday_projection_bond_track_sell_plan_and_v3_endpoints(tmp_path: Path) -> None:
+    # Intraday progress at 13:30 = 150/240 = 0.625 -> projected volume is 1.6x raw
+    prog = intraday_trading_progress(datetime(2026, 12, 28, 13, 30))
+    assert abs(prog - 0.625) < 0.01
+
+    # Bond ETF with high temperature MUST stay steady ballast, NEVER halted as equity bubble
+    hist_hot = [
+        {"date": f"2026-01-{(i % 28) + 1:02d}", "close": 110.0 + i * 0.1, "volume": 1000, "turnover": 1e9, "change_pct": 0.1}
+        for i in range(150)
+    ]
+    m_bond = compute_etf_metrics(hist_hot, {"price": 125.0, "change_pct": 0.05, "volume": 1000, "source": "mock_live"}, "固收债基")
+    plan = generate_dca_action_plan(
+        [
+            {"fund_code": "019524", "fund_name": "30年国债联接A", "category": "固收债基", "mapping_status": "confirmed", "current_amount": 1000, "target_weight": 100, "profit_pct": 4, "stop_profit_pct": 25, "metrics": m_bond},
+        ],
+        {"dca_budget": 1000.0},
+    )
+    assert plan["items"][0]["action"] == "稳健压舱定投"
+    assert plan["items"][0]["suggested_amount"] > 0
+
+    # Sell plan triggers for profitable hot holding + ERP & stress test & opinion verifier
+    m_hot_eq = compute_etf_metrics(hist_hot, {"price": 125.0, "change_pct": 1.0, "volume": 1000, "source": "mock_live"}, "海外QDII")
+    sell = generate_sell_action_plan(
+        [{"fund_code": "270042", "fund_name": "纳指联接", "category": "海外QDII", "mapping_status": "confirmed", "current_amount": 10000, "profit_pct": 32.0, "stop_profit_pct": 25.0, "weight_pct": 20.0, "has_7d_fee_risk": True, "metrics": m_hot_eq}],
+        {"stop_profit_pct": 25.0, "trailing_stop_pct": 8.0},
+    )
+    assert len(sell["items"]) == 1
+    assert sell["items"][0]["has_7d_fee_risk"] is True
+
+    erp = compute_erp_thermometer({"csi300_pe": 13.99, "csi300_div_yield_pct": 2.96, "bond_10y_yield_pct": 1.80, "pe_date": "2026-12-25", "bond_source": "test"})
+    assert erp["available"] is True and erp["erp_pct"] > 5.0
+
+    # Full V3 endpoints smoke test
+    test_db = Database(tmp_path / "v3.db")
+    app = create_app(database=test_db, market=MockMarketService())  # type: ignore[arg-type]
+    client = TestClient(app)
+    dash = client.get("/api/dashboard").json()
+    assert "sell_plan" in dash and "stress_test" in dash and "risk_profiles" in dash
+    assert client.post("/api/watchlist-targets", json={"fund_code": "021533", "target_temp_below": 35}).status_code == 200
+    assert len(client.get("/api/watchlist").json()["sniper_targets"]) == 1
+    assert client.get("/api/holdings/110020/detail").status_code == 200
+    rad = client.get("/api/radar").json()
+    assert len(rad["sector_board"]) == 18 and rad["erp"]["available"] is True
+    ver = client.post("/api/ai/verify-opinion", json={"opinion_text": "大V喊你满仓追高半导体和红利低波"}).json()
+    assert len(ver["matched_sectors"]) >= 2
+    assert client.post("/api/plan/risk-profile/conservative").status_code == 200

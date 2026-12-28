@@ -1,15 +1,17 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { EChartsOption } from 'echarts'
-import { RefreshCw, Clock, AlertCircle, Activity } from 'lucide-react'
+import { AlertCircle, Activity, Crosshair, Plus, Trash2, Search } from 'lucide-react'
 import { api, fmtMoney, fmtPct, signalToneColors, toneColor } from '../api'
-import type { MinuteSeries, ThemeMode, WatchlistData } from '../types'
+import type { CatalogItem, MinuteSeries, NavTab, ThemeMode, WatchlistData } from '../types'
 import { EChartBox } from './EChartBox'
 
 interface Props {
   theme: ThemeMode
+  refreshTick: number
+  onNavigate: (tab: NavTab) => void
 }
 
-export function WatchlistPage({ theme }: Props) {
+export function WatchlistPage({ theme, refreshTick, onNavigate }: Props) {
   const [data, setData] = useState<WatchlistData | null>(null)
   const [loading, setLoading] = useState(true)
   const [autoRefresh, setAutoRefresh] = useState(true)
@@ -18,31 +20,63 @@ export function WatchlistPage({ theme }: Props) {
   const [selectedName, setSelectedName] = useState<string>('')
   const [minuteData, setMinuteData] = useState<MinuteSeries | null>(null)
   const [minuteLoading, setMinuteLoading] = useState(false)
-
   const initializedRef = useRef(false)
+  const selectedSymbolRef = useRef('')
 
-  const loadWatchlist = useCallback(async (force = false) => {
+  // Sniper Observation Pool form state
+  const [sniperQuery, setSniperQuery] = useState('')
+  const [sniperCandidates, setSniperCandidates] = useState<CatalogItem[]>([])
+  const [sniperSelected, setSniperSelected] = useState<CatalogItem | null>(null)
+  const [sniperTempBelow, setSniperTempBelow] = useState('35')
+  const [sniperVolRatio, setSniperVolRatio] = useState('1.5')
+
+  useEffect(() => {
+    selectedSymbolRef.current = selectedSymbol
+  }, [selectedSymbol])
+
+  const loadMinute = useCallback(async (sym: string, silent = false) => {
+    if (!sym) return
+    if (!silent) setMinuteLoading(true)
     try {
-      const res = await api.getWatchlist(force)
-      setData(res)
-      if (res.items.length > 0 && !initializedRef.current) {
-        const firstMapped = res.items.find((it) => it.etf_symbol)
-        if (firstMapped) {
-          initializedRef.current = true
-          setSelectedSymbol(firstMapped.etf_symbol)
-          setSelectedName(`${firstMapped.fund_name}（对应 ${firstMapped.etf_name}）`)
-        }
-      }
+      const res = await api.getEtfMinute(sym)
+      setMinuteData(res)
     } finally {
-      setLoading(false)
+      if (!silent) setMinuteLoading(false)
     }
   }, [])
 
-  useEffect(() => {
-    loadWatchlist(false)
-  }, [loadWatchlist])
+  const loadWatchlist = useCallback(
+    async (force = false) => {
+      try {
+        const res = await api.getWatchlist(force)
+        setData(res)
+        let activeSym = selectedSymbolRef.current
+        if (!initializedRef.current) {
+          const firstMapped = res.items.find((it) => it.etf_symbol)
+          if (firstMapped) {
+            initializedRef.current = true
+            activeSym = firstMapped.etf_symbol
+            setSelectedSymbol(firstMapped.etf_symbol)
+            setSelectedName(`${firstMapped.fund_name}（对应 ${firstMapped.etf_name}）`)
+            loadMinute(firstMapped.etf_symbol, false)
+            return
+          }
+        }
+        // Keep intraday minute curve synchronized on every 20s poll!
+        if (force && activeSym) {
+          loadMinute(activeSym, true)
+        }
+      } finally {
+        setLoading(false)
+      }
+    },
+    [loadMinute],
+  )
 
-  // Auto-refresh polling every 20s
+  useEffect(() => {
+    loadWatchlist(refreshTick > 0)
+  }, [loadWatchlist, refreshTick])
+
   useEffect(() => {
     if (!autoRefresh) return
     const timer = window.setInterval(() => {
@@ -57,31 +91,47 @@ export function WatchlistPage({ theme }: Props) {
     return () => window.clearInterval(timer)
   }, [autoRefresh, loadWatchlist])
 
-  // Load minute intraday curve when symbol changes
   useEffect(() => {
-    if (!selectedSymbol) return
-    let active = true
-    setMinuteLoading(true)
-    api
-      .getEtfMinute(selectedSymbol)
-      .then((res) => {
-        if (active) setMinuteData(res)
-      })
-      .finally(() => {
-        if (active) setMinuteLoading(false)
-      })
-    return () => {
-      active = false
+    if (!sniperQuery.trim() || sniperSelected) {
+      setSniperCandidates([])
+      return
     }
-  }, [selectedSymbol])
+    const t = window.setTimeout(() => {
+      api.searchCatalog(sniperQuery).then((res) => setSniperCandidates(res.items.slice(0, 6)))
+    }, 220)
+    return () => window.clearTimeout(t)
+  }, [sniperQuery, sniperSelected])
+
+  const handleAddSniper = async (e: React.FormEvent) => {
+    e.preventDefault()
+    const code = sniperSelected?.fund_code || sniperQuery.trim().slice(0, 6)
+    if (!/^\d{6}$/.test(code)) return
+    await api.upsertWatchlistTarget({
+      fund_code: code,
+      fund_name: sniperSelected?.fund_name,
+      category: sniperSelected?.category,
+      etf_code: sniperSelected?.etf_code,
+      etf_market: sniperSelected?.etf_market,
+      etf_name: sniperSelected?.etf_name,
+      target_temp_below: Number(sniperTempBelow) || 35,
+      target_vol_ratio: Number(sniperVolRatio) || 1.5,
+    })
+    setSniperQuery('')
+    setSniperSelected(null)
+    loadWatchlist(true)
+  }
+
+  const handleDeleteSniper = async (code: string) => {
+    await api.deleteWatchlistTarget(code)
+    loadWatchlist(false)
+  }
 
   const isDark = theme === 'dark'
   const minuteOption: EChartsOption = useMemo(() => {
     const pts = minuteData?.points || []
     const prevClose = minuteData?.prev_close || 0
     const latestPct = pts.length > 0 ? pts[pts.length - 1].pct : 0
-    const lineColor =
-      latestPct >= 0 ? (isDark ? '#e26464' : '#c23b3b') : isDark ? '#39ab7b' : '#1b7a54'
+    const lineColor = latestPct >= 0 ? (isDark ? '#e26464' : '#c23b3b') : isDark ? '#39ab7b' : '#1b7a54'
     const textColor = isDark ? '#aeb8c7' : '#4a5565'
     const gridBorder = isDark ? 'rgba(235,240,248,0.08)' : 'rgba(18,24,32,0.08)'
 
@@ -117,7 +167,6 @@ export function WatchlistPage({ theme }: Props) {
           type: 'line',
           data: pts.map((p) => p.price),
           showSymbol: false,
-          smooth: false,
           lineStyle: { width: 2, color: lineColor },
           areaStyle: {
             color: {
@@ -149,61 +198,19 @@ export function WatchlistPage({ theme }: Props) {
   if (loading && !data) {
     return (
       <div className="surface-panel p-8 text-center text-sm" style={{ color: 'var(--text-muted)' }}>
-        正在连接实时场内 ETF 行情源...
+        正在直连实时场内 ETF 行情源...
       </div>
     )
   }
 
   return (
     <div className="space-y-5">
-      {/* Top Decision Window & Polling Control */}
-      <section className="surface-panel p-5 flex flex-wrap items-center justify-between gap-4">
-        <div className="flex items-start gap-3">
-          <Clock
-            size={20}
-            className="mt-0.5 shrink-0"
-            style={{ color: data?.trading_window.is_decision_window ? 'var(--up)' : 'var(--accent)' }}
-          />
-          <div>
-            <div className="font-semibold text-base">{data?.trading_window.title}</div>
-            <div className="text-sm mt-0.5" style={{ color: 'var(--text-secondary)' }}>
-              {data?.trading_window.countdown_text} · 通过绑定底层场内 ETF 实时价格估算支付宝场外联接当日涨跌
-            </div>
-          </div>
-        </div>
-
-        <div className="flex items-center gap-3">
-          <label className="inline-flex items-center gap-2 text-sm cursor-pointer select-none" style={{ color: 'var(--text-secondary)' }}>
-            <input
-              type="checkbox"
-              checked={autoRefresh}
-              onChange={(e) => {
-                setAutoRefresh(e.target.checked)
-                setCountdown(20)
-              }}
-            />
-            <span className="num">自动盯盘 ({autoRefresh ? `${countdown}s` : '已暂停'})</span>
-          </label>
-          <button
-            type="button"
-            onClick={() => {
-              setCountdown(20)
-              loadWatchlist(true)
-            }}
-            className="btn-secondary px-3.5 py-1.5 text-sm inline-flex items-center gap-1.5"
-          >
-            <RefreshCw size={14} />
-            立即刷新
-          </button>
-        </div>
-      </section>
-
-      {/* Intraday Alert Strip */}
+      {/* Intraday Alert Strip (No duplicated top-header trading window card!) */}
       {data && data.alerts.length > 0 && (
-        <section className="surface-panel p-4 space-y-2" style={{ borderLeft: '3px solid var(--warn)' }}>
+        <section className="surface-panel p-4 space-y-1.5" style={{ borderLeft: '3px solid var(--warn)' }}>
           <div className="text-sm font-semibold flex items-center gap-1.5">
             <AlertCircle size={15} style={{ color: 'var(--warn)' }} />
-            盘中机会与过热异动提醒
+            盘中机会与观察池触发提醒
           </div>
           {data.alerts.map((a, idx) => (
             <div key={idx} className="text-sm" style={{ color: 'var(--text-secondary)' }}>
@@ -213,49 +220,65 @@ export function WatchlistPage({ theme }: Props) {
         </section>
       )}
 
-      {/* Intraday Minute Chart */}
+      {/* Intraday Minute Chart with integrated 20s auto-sync control */}
       <section className="surface-panel p-5">
-        <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+        <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
           <div>
             <h2 className="text-base font-semibold m-0 flex items-center gap-2">
               <Activity size={16} style={{ color: 'var(--accent)' }} />
-              分时走势参考：{selectedName || '请选择下方持仓'}
+              实时分时曲线：{selectedName || '点击下方任意标的切换'}
             </h2>
             <p className="text-xs mt-1 mb-0" style={{ color: 'var(--text-muted)' }}>
-              点击下方任意支付宝持仓行即可切换对应场内 ETF 实时分时图
+              分时图与下方行情表每 20 秒同步自动刷新（点顶部「同步行情」可立即强制刷新）
             </p>
           </div>
-          <div className="text-right">
-            <div className="text-xs" style={{ color: 'var(--text-muted)' }}>
-              今日组合总估算盈亏
-            </div>
-            <div
-              className="num text-lg font-semibold"
-              style={{ color: toneColor(data?.summary.today_est_profit || 0) }}
+          <div className="flex items-center gap-4">
+            <label
+              className="inline-flex items-center gap-1.5 text-xs cursor-pointer select-none"
+              style={{ color: 'var(--text-secondary)' }}
             >
-              {fmtMoney(data?.summary.today_est_profit || 0, true)} ({fmtPct(data?.summary.today_est_pct || 0)})
+              <input
+                type="checkbox"
+                checked={autoRefresh}
+                onChange={(e) => {
+                  setAutoRefresh(e.target.checked)
+                  setCountdown(20)
+                }}
+              />
+              <span className="num">自动盯盘 ({autoRefresh ? `${countdown}s` : '暂停'})</span>
+            </label>
+            <div className="text-right">
+              <div className="text-xs" style={{ color: 'var(--text-muted)' }}>
+                今日组合估算盈亏
+              </div>
+              <div
+                className="num text-base font-semibold"
+                style={{ color: toneColor(data?.summary.today_est_profit || 0) }}
+              >
+                {fmtMoney(data?.summary.today_est_profit || 0, true)} ({fmtPct(data?.summary.today_est_pct || 0)})
+              </div>
             </div>
           </div>
         </div>
         {minuteLoading ? (
-          <div className="h-[250px] flex items-center justify-center text-sm" style={{ color: 'var(--text-muted)' }}>
-            正在加载分时曲线...
+          <div className="h-[245px] flex items-center justify-center text-sm" style={{ color: 'var(--text-muted)' }}>
+            正在加载实时分时曲线...
           </div>
         ) : minuteData && minuteData.points.length > 0 ? (
-          <EChartBox option={minuteOption} height={250} />
+          <EChartBox option={minuteOption} height={245} />
         ) : (
-          <div className="h-[250px] flex items-center justify-center text-sm" style={{ color: 'var(--text-muted)' }}>
-            当前非交易时段或该标的暂无分钟数据
+          <div className="h-[245px] flex items-center justify-center text-sm" style={{ color: 'var(--text-muted)' }}>
+            当前非交易时段或该标的暂无分钟分时数据
           </div>
         )}
       </section>
 
-      {/* Live Watchlist Table */}
+      {/* Holding Live Watchlist Table */}
       <section className="surface-panel p-5">
         <div className="flex items-center justify-between mb-3">
-          <h2 className="text-base font-semibold m-0">持仓实时监控列表</h2>
+          <h2 className="text-base font-semibold m-0">已持有支付宝 ETF 实时盯盘</h2>
           <span className="text-xs" style={{ color: 'var(--text-muted)' }}>
-            联接基金仓位约 95%，已按系数换算场外参考涨跌
+            点击任意行切换上方分时曲线
           </span>
         </div>
 
@@ -267,13 +290,13 @@ export function WatchlistPage({ theme }: Props) {
                 <th className="py-2.5 px-3 font-medium whitespace-nowrap">映射场内 ETF</th>
                 <th className="py-2.5 px-3 font-medium text-right whitespace-nowrap">场内现价 / 涨跌</th>
                 <th className="py-2.5 px-3 font-medium text-right whitespace-nowrap">预估今日盈亏</th>
-                <th className="py-2.5 px-3 font-medium whitespace-nowrap">近3年水温</th>
+                <th className="py-2.5 px-3 font-medium whitespace-nowrap">3年水温</th>
                 <th className="py-2.5 pl-3 font-medium whitespace-nowrap">盘中提醒</th>
               </tr>
             </thead>
             <tbody>
               {data?.items.map((item) => {
-                const isSelected = selectedSymbol === item.etf_symbol
+                const isSelected = selectedSymbol === item.etf_symbol && !!item.etf_symbol
                 const colors = signalToneColors(item.signal_tone)
                 const q = item.live_quote
                 return (
@@ -283,11 +306,12 @@ export function WatchlistPage({ theme }: Props) {
                       if (!item.etf_symbol) return
                       setSelectedSymbol(item.etf_symbol)
                       setSelectedName(`${item.fund_name}（对应 ${item.etf_name}）`)
+                      loadMinute(item.etf_symbol, false)
                     }}
                     className={`table-row text-sm ${item.etf_symbol ? 'cursor-pointer' : ''}`}
-                    style={isSelected && item.etf_symbol ? { backgroundColor: 'var(--accent-soft)' } : undefined}
+                    style={isSelected ? { backgroundColor: 'var(--accent-soft)' } : undefined}
                   >
-                    <td className="py-3 pr-3">
+                    <td className="py-3 pr-3 whitespace-nowrap">
                       <div className="font-medium">{item.fund_name}</div>
                       <div className="num text-xs" style={{ color: 'var(--text-muted)' }}>
                         {item.fund_code} · 持仓 {fmtMoney(item.current_amount)}
@@ -296,7 +320,7 @@ export function WatchlistPage({ theme }: Props) {
                     <td className="py-3 px-3 whitespace-nowrap">
                       <div>{item.etf_name}</div>
                       <div className="num text-xs" style={{ color: 'var(--text-muted)' }}>
-                        {item.etf_code} {q ? `· 成交 ${q.turnover_yi}亿` : ''}
+                        {item.etf_code || '未关联'} {q ? `· 成交 ${q.turnover_yi}亿` : ''}
                       </div>
                     </td>
                     <td className="py-3 px-3 text-right num whitespace-nowrap">
@@ -314,8 +338,8 @@ export function WatchlistPage({ theme }: Props) {
                       </div>
                     </td>
                     <td className="py-3 px-3 whitespace-nowrap">
-                      <div className="num text-xs mb-1" style={{ color: 'var(--text-secondary)' }}>
-                        {item.temperature !== null ? `水温 ${item.temperature}°` : '待确认关联'}
+                      <div className="num text-xs mb-0.5" style={{ color: 'var(--text-secondary)' }}>
+                        {item.temperature !== null ? `${item.temperature}°` : '待确认'}
                       </div>
                       <span
                         className="inline-block px-2 py-0.5 rounded text-xs font-medium"
@@ -324,13 +348,24 @@ export function WatchlistPage({ theme }: Props) {
                         {item.signal_label}
                       </span>
                     </td>
-                    <td className="py-3 pl-3 text-xs" style={{ color: 'var(--text-secondary)', maxWidth: 250 }}>
-                      {item.alert_text ? (
+                    <td className="py-3 pl-3 text-xs" style={{ color: 'var(--text-secondary)', maxWidth: 260 }}>
+                      {item.mapping_status === 'unmapped' ? (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            onNavigate('plan')
+                          }}
+                          className="btn-secondary px-2 py-1 text-xs"
+                        >
+                          去绑定对应 ETF
+                        </button>
+                      ) : item.alert_text ? (
                         <span style={{ color: item.alert_tone === 'risk' ? 'var(--up)' : 'var(--accent)', fontWeight: 500 }}>
                           {item.alert_text}
                         </span>
                       ) : item.is_qdii ? (
-                        <span>QDII 场外按净值申购无场内高溢价，但受美港股隔夜与汇率影响</span>
+                        <span>QDII 场外按净值申购无场内溢价</span>
                       ) : (
                         <span>波动正常，14:30 后复核即可</span>
                       )}
@@ -341,6 +376,182 @@ export function WatchlistPage({ theme }: Props) {
             </tbody>
           </table>
         </div>
+      </section>
+
+      {/* Sniper Observation Pool (NEW V3: Track unowned ETFs waiting for dips) */}
+      <section className="surface-panel p-5 space-y-4">
+        <div>
+          <h2 className="text-base font-semibold m-0 flex items-center gap-2">
+            <Crosshair size={16} style={{ color: 'var(--accent)' }} />
+            自选蹲坑观察池（盯还没买、想等低位或放量再上车的 ETF）
+          </h2>
+          <p className="text-xs mt-1 mb-0" style={{ color: 'var(--text-secondary)' }}>
+            添加想蹲守的支付宝场外 ETF，一旦跌破你设的 3 年水温线或出现大资金放量异动，立刻亮灯提示上车。
+          </p>
+        </div>
+
+        <form onSubmit={handleAddSniper} className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end">
+          <div className="sm:col-span-6 relative">
+            <label className="block text-xs mb-1" style={{ color: 'var(--text-muted)' }}>
+              搜索任意支付宝基金加入观察池
+            </label>
+            <div className="relative">
+              <Search
+                size={14}
+                className="absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                style={{ color: 'var(--text-muted)' }}
+              />
+              <input
+                type="text"
+                value={sniperQuery}
+                onChange={(e) => {
+                  setSniperQuery(e.target.value)
+                  setSniperSelected(null)
+                }}
+                placeholder="输入代码或名称，如 机器人、科创50、证券、018344..."
+                className="input-field w-full pl-9 text-sm"
+              />
+            </div>
+            {sniperCandidates.length > 0 && (
+              <div
+                className="absolute z-30 left-0 right-0 mt-1 rounded-xl overflow-hidden max-h-48 overflow-y-auto"
+                style={{
+                  backgroundColor: 'var(--bg-surface)',
+                  border: '1px solid var(--border-strong)',
+                  boxShadow: 'var(--shadow-popover)',
+                }}
+              >
+                {sniperCandidates.map((c) => (
+                  <button
+                    key={c.fund_code}
+                    type="button"
+                    onClick={() => {
+                      setSniperSelected(c)
+                      setSniperQuery(`${c.fund_code} ${c.fund_name}`)
+                      setSniperCandidates([])
+                    }}
+                    className="w-full px-3 py-2 text-left text-xs flex justify-between border-0 bg-transparent cursor-pointer table-row"
+                    style={{ color: 'var(--text-primary)' }}
+                  >
+                    <span className="truncate">
+                      <strong className="num mr-1.5">{c.fund_code}</strong>
+                      {c.fund_name}
+                    </span>
+                    <span style={{ color: 'var(--text-muted)' }}>{c.etf_code ? `ETF ${c.etf_code}` : '待绑定'}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+          <div className="sm:col-span-2">
+            <label className="block text-xs mb-1" style={{ color: 'var(--text-muted)' }}>
+              水温低于 (°)
+            </label>
+            <input
+              type="number"
+              value={sniperTempBelow}
+              onChange={(e) => setSniperTempBelow(e.target.value)}
+              className="input-field w-full num text-sm"
+            />
+          </div>
+          <div className="sm:col-span-2">
+            <label className="block text-xs mb-1" style={{ color: 'var(--text-muted)' }}>
+              或放量达 (倍)
+            </label>
+            <input
+              type="number"
+              step="0.1"
+              value={sniperVolRatio}
+              onChange={(e) => setSniperVolRatio(e.target.value)}
+              className="input-field w-full num text-sm"
+            />
+          </div>
+          <div className="sm:col-span-2">
+            <button type="submit" className="btn-primary w-full py-2 text-xs inline-flex items-center justify-center gap-1 h-[39px]">
+              <Plus size={14} />
+              加入蹲坑
+            </button>
+          </div>
+        </form>
+
+        {data && data.sniper_targets.length > 0 ? (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse">
+              <thead>
+                <tr className="text-xs" style={{ color: 'var(--text-muted)', borderBottom: '1px solid var(--border-hairline)' }}>
+                  <th className="py-2 pr-3 font-medium whitespace-nowrap">蹲坑标的</th>
+                  <th className="py-2 px-3 font-medium text-right whitespace-nowrap">实时涨跌</th>
+                  <th className="py-2 px-3 font-medium text-right whitespace-nowrap">当前3年水温 / 目标</th>
+                  <th className="py-2 px-3 font-medium text-right whitespace-nowrap">折算量比 / 目标</th>
+                  <th className="py-2 px-3 font-medium whitespace-nowrap">触发状态</th>
+                  <th className="py-2 pl-3 font-medium text-right whitespace-nowrap">操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                {data.sniper_targets.map((t) => (
+                  <tr
+                    key={t.fund_code}
+                    onClick={() => {
+                      if (!t.etf_symbol) return
+                      setSelectedSymbol(t.etf_symbol)
+                      setSelectedName(`[蹲坑] ${t.fund_name}（对应 ${t.etf_name}）`)
+                      loadMinute(t.etf_symbol, false)
+                    }}
+                    className={`table-row text-sm ${t.etf_symbol ? 'cursor-pointer' : ''}`}
+                  >
+                    <td className="py-2.5 pr-3 whitespace-nowrap">
+                      <div className="font-medium">{t.fund_name}</div>
+                      <div className="num text-xs" style={{ color: 'var(--text-muted)' }}>
+                        {t.fund_code} → ETF {t.etf_code || '未关联'}
+                      </div>
+                    </td>
+                    <td
+                      className="py-2.5 px-3 text-right num whitespace-nowrap"
+                      style={{ color: toneColor(t.live_quote?.change_pct || 0) }}
+                    >
+                      {t.live_quote ? fmtPct(t.live_quote.change_pct) : '--'}
+                    </td>
+                    <td className="py-2.5 px-3 text-right num whitespace-nowrap">
+                      {t.temperature !== null ? `${t.temperature}°` : '--'} / ≤{t.target_temp_below}°
+                    </td>
+                    <td className="py-2.5 px-3 text-right num whitespace-nowrap">
+                      {t.volume_ratio}x / ≥{t.target_vol_ratio}x
+                    </td>
+                    <td className="py-2.5 px-3 whitespace-nowrap">
+                      <span
+                        className="px-2 py-0.5 rounded text-xs font-medium"
+                        style={{
+                          color: t.triggered ? 'var(--accent)' : 'var(--text-secondary)',
+                          backgroundColor: t.triggered ? 'var(--accent-soft)' : 'var(--bg-subtle)',
+                        }}
+                      >
+                        {t.trigger_reason}
+                      </span>
+                    </td>
+                    <td className="py-2.5 pl-3 text-right whitespace-nowrap">
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          handleDeleteSniper(t.fund_code)
+                        }}
+                        className="btn-secondary p-1.5"
+                        style={{ color: 'var(--up)' }}
+                        title="移出观察池"
+                      >
+                        <Trash2 size={13} />
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        ) : (
+          <div className="text-xs py-2" style={{ color: 'var(--text-muted)' }}>
+            观察池为空。可以在上方搜索添加，或去「全场资金雷达」看到心仪低位赛道一键加入蹲坑。
+          </div>
+        )}
       </section>
     </div>
   )

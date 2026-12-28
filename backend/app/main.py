@@ -1,4 +1,4 @@
-"""FastAPI entrypoint for Compound Compass V2 (Alipay Off-Market ETF Desktop & Web Workbench)."""
+"""FastAPI entrypoint for Compound Compass V3 (Alipay Off-Market ETF Desktop Workbench)."""
 
 from __future__ import annotations
 
@@ -13,8 +13,10 @@ from pydantic import BaseModel, Field
 
 from .catalog import (
     CATALOG_BY_CODE,
+    MARKET_SECTOR_ETFS,
     NATIONAL_TEAM_ETFS,
     PORTFOLIO_TEMPLATES,
+    RISK_PROFILES,
     infer_etf_market,
 )
 from .db import Database, db as default_db, get_frontend_dist_dir
@@ -24,9 +26,13 @@ from .services.analytics import (
     calculate_xirr,
     classify_news_items,
     compute_correlation_and_risk_parity,
+    compute_erp_thermometer,
     compute_etf_metrics,
+    compute_market_sector_hotboard,
     compute_smart_money_radar,
+    compute_stress_test,
     generate_dca_action_plan,
+    generate_sell_action_plan,
     get_alipay_trading_window,
     has_recent_7d_buy,
 )
@@ -79,9 +85,24 @@ class TransactionInput(BaseModel):
     nav: float = Field(default=0.0, ge=0)
     fee: float = Field(default=0.0, ge=0)
     notes: str = ""
+    sync_holding: bool = True  # True=今日新交易更新现值; False=仅补录历史流水算XIRR
+
+
+class WatchlistTargetInput(BaseModel):
+    fund_code: str = Field(..., min_length=6, max_length=6)
+    fund_name: str | None = None
+    category: str | None = None
+    etf_code: str | None = None
+    etf_market: str | None = None
+    etf_name: str | None = None
+    target_temp_below: float = Field(default=35.0, ge=5.0, le=90.0)
+    target_vol_ratio: float = Field(default=1.5, ge=0.5, le=5.0)
+    notes: str = ""
+    preserve_existing: bool = False
 
 
 class PlanConfigInput(BaseModel):
+    risk_profile: str = "balanced"
     template_key: str = "balanced_growth"
     dca_budget: float = Field(default=3000.0, ge=100)
     dca_frequency: str = "monthly"
@@ -90,6 +111,7 @@ class PlanConfigInput(BaseModel):
     valuation_boost_low: float = Field(default=1.4, ge=1.0, le=2.5)
     valuation_cut_high: float = Field(default=0.4, ge=0.0, le=1.0)
     stop_profit_pct: float = Field(default=25.0, ge=5.0, le=200.0)
+    trailing_stop_pct: float = Field(default=8.0, ge=2.0, le=30.0)
     max_sector_weight_pct: float = Field(default=15.0, ge=5.0, le=50.0)
 
 
@@ -112,11 +134,14 @@ class NewsInterpretRequest(BaseModel):
     content: str
 
 
+class OpinionVerifyRequest(BaseModel):
+    opinion_text: str = Field(..., min_length=2)
+
+
 # ----------------------------------------------------------------------
-# Auto-repair legacy mis-mapped V1 holdings (e.g. "场外基金 021533" -> 510300)
+# Auto-repair legacy mis-mapped V1 holdings (safe & retryable)
 # ----------------------------------------------------------------------
 def _repair_legacy_unknown_holdings(database: Database, market: MarketDataService) -> None:
-    """One-time migration for V1 auto-fallback records; NEVER overwrites manual bindings and clears broken 510300 fallback even offline."""
     meta = database.get_setting("app_meta", {"seeded_demo": False})
     if meta.get("legacy_repaired_v2"):
         return
@@ -141,7 +166,6 @@ def _repair_legacy_unknown_holdings(database: Database, market: MarketDataServic
                 h["mapping_status"] = resolved.get("mapping_status", "inferred")
                 database.upsert_holding(h)
             else:
-                # Directory temporarily unavailable: clear erroneous 510300 fallback immediately and keep retryable
                 h["etf_code"] = ""
                 h["etf_market"] = ""
                 h["etf_name"] = "待确认关联 ETF"
@@ -152,6 +176,14 @@ def _repair_legacy_unknown_holdings(database: Database, market: MarketDataServic
     if not unresolved_remain:
         meta["legacy_repaired_v2"] = True
         database.set_setting("app_meta", meta)
+
+
+def _get_sector_board(market: MarketDataService, force_refresh: bool = False) -> list[dict[str, Any]]:
+    syms = [f"{s['etf_market']}{s['etf_code']}" for s in MARKET_SECTOR_ETFS]
+    codes = [s["etf_code"] for s in MARKET_SECTOR_ETFS]
+    quotes = market.get_realtime_etf_quotes(syms, force_refresh=force_refresh)
+    histories = market.batch_get_etf_histories(codes, days=750)
+    return compute_market_sector_hotboard(quotes, histories)
 
 
 # ----------------------------------------------------------------------
@@ -169,8 +201,9 @@ def build_portfolio_snapshot(
         holdings = database.seed_demo_portfolio()
 
     plan_config = database.get_setting("plan_config", {})
-    if "max_sector_weight_pct" not in plan_config:
-        plan_config["max_sector_weight_pct"] = 15.0
+    plan_config.setdefault("risk_profile", "balanced")
+    plan_config.setdefault("trailing_stop_pct", 8.0)
+    plan_config.setdefault("max_sector_weight_pct", 15.0)
 
     mapped_holdings = [h for h in holdings if h.get("etf_code") and h.get("mapping_status") != "unmapped"]
     symbols = [f"{h['etf_market']}{h['etf_code']}" for h in mapped_holdings if h.get("etf_market")]
@@ -328,6 +361,10 @@ def build_portfolio_snapshot(
     health_score = max(20, min(98, health_score))
 
     action_plan = generate_dca_action_plan(enriched, plan_config)
+    sell_plan = generate_sell_action_plan(enriched, plan_config)
+    rp_key = plan_config.get("risk_profile", "balanced")
+    tolerance = float(RISK_PROFILES.get(rp_key, RISK_PROFILES["balanced"])["max_drawdown_tolerance"])
+    stress_test = compute_stress_test(enriched, risk_tolerance_pct=tolerance)
     correlation = compute_correlation_and_risk_parity(enriched, histories)
 
     total_profit = round(total_amount - total_cost, 2)
@@ -364,6 +401,9 @@ def build_portfolio_snapshot(
         "category_breakdown": category_breakdown,
         "holdings": enriched,
         "action_plan": action_plan,
+        "sell_plan": sell_plan,
+        "stress_test": stress_test,
+        "risk_profiles": RISK_PROFILES,
         "correlation": correlation,
         "plan_config": plan_config,
     }
@@ -373,7 +413,7 @@ def create_app(
     database: Database = default_db,
     market: MarketDataService = default_market,
 ) -> FastAPI:
-    app = FastAPI(title="复利罗盘 Compound Compass API", version="2.0.0")
+    app = FastAPI(title="复利罗盘 Compound Compass API", version="3.0.0")
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
@@ -384,12 +424,15 @@ def create_app(
 
     @app.get("/api/health")
     def health() -> dict[str, Any]:
-        return {"status": "ok", "version": "2.0.0", "time": datetime.now().isoformat()}
+        return {"status": "ok", "version": "3.0.0", "time": datetime.now().isoformat()}
 
     @app.get("/api/dashboard")
     def get_dashboard(refresh: bool = False) -> dict[str, Any]:
         return build_portfolio_snapshot(database, market, force_refresh_quotes=refresh)
 
+    # ------------------------------------------------------------------
+    # Watchlist + Sniper Observation Pool (蹲坑观察池)
+    # ------------------------------------------------------------------
     @app.get("/api/watchlist")
     def get_watchlist(refresh: bool = False) -> dict[str, Any]:
         snap = build_portfolio_snapshot(database, market, force_refresh_quotes=refresh)
@@ -435,18 +478,88 @@ def create_app(
                     "alert_tone": alert_tone,
                 }
             )
+
+        # Enrich sniper targets (蹲坑观察池)
+        raw_targets = database.list_watchlist_targets()
+        t_syms = [f"{t['etf_market']}{t['etf_code']}" for t in raw_targets if t.get("etf_market") and t.get("etf_code")]
+        t_codes = [t["etf_code"] for t in raw_targets if t.get("etf_code")]
+        t_quotes = market.get_realtime_etf_quotes(t_syms, force_refresh=refresh) if t_syms else {}
+        t_hists = market.batch_get_etf_histories(t_codes, days=750) if t_codes else {}
+        sniper_targets = []
+        for t in raw_targets:
+            sym = f"{t['etf_market']}{t['etf_code']}".lower() if (t.get("etf_market") and t.get("etf_code")) else ""
+            q = t_quotes.get(sym) if sym else None
+            hist = t_hists.get(t["etf_code"], []) if t.get("etf_code") else []
+            m = compute_etf_metrics(hist, q, t["category"], "confirmed" if sym else "unmapped")
+            temp = m["temperature"]
+            vol_r = m["volume_ratio_20d"]
+            triggered_temp = temp is not None and temp <= float(t["target_temp_below"])
+            triggered_vol = vol_r >= float(t["target_vol_ratio"])
+            triggered = triggered_temp or triggered_vol
+            trigger_reason = (
+                f"已跌入蹲坑低位（水温 {temp}° ≤ {t['target_temp_below']}°）"
+                if triggered_temp
+                else (f"放量异动（折算量比 {vol_r}x ≥ {t['target_vol_ratio']}x）" if triggered_vol else "继续耐心蹲守")
+            )
+            if triggered:
+                alerts.append({"fund_name": f"[蹲坑触发] {t['fund_name']}", "text": trigger_reason, "tone": "opportunity"})
+            sniper_targets.append(
+                {
+                    **t,
+                    "etf_symbol": sym,
+                    "live_quote": q,
+                    "temperature": temp,
+                    "volume_ratio": vol_r,
+                    "triggered": triggered,
+                    "trigger_reason": trigger_reason,
+                }
+            )
+
         return {
             "trading_window": snap["trading_window"],
             "data_freshness": snap["data_freshness"],
             "summary": snap["summary"],
             "items": items,
+            "sniper_targets": sniper_targets,
             "alerts": alerts,
         }
+
+    @app.post("/api/watchlist-targets")
+    def upsert_watchlist_target(payload: WatchlistTargetInput) -> dict[str, Any]:
+        code = payload.fund_code.strip()
+        resolved = market.resolve_fund_info(code)
+        ec = (payload.etf_code or resolved["etf_code"]).strip()
+        em = (payload.etf_market or (infer_etf_market(ec) if ec else "")).strip().lower()
+        saved, created = database.upsert_watchlist_target(
+            {
+                "fund_code": code,
+                "fund_name": (payload.fund_name or resolved["fund_name"]).strip(),
+                "category": payload.category or resolved["category"],
+                "etf_code": ec,
+                "etf_market": em,
+                "etf_name": (payload.etf_name or resolved["etf_name"]).strip(),
+                "target_temp_below": payload.target_temp_below,
+                "target_vol_ratio": payload.target_vol_ratio,
+                "notes": payload.notes.strip(),
+            },
+            preserve_existing=payload.preserve_existing,
+        )
+        return {"target": saved, "created": created, "already_exists": not created}
+
+    @app.delete("/api/watchlist-targets/{fund_code}")
+    def delete_watchlist_target(fund_code: str) -> dict[str, Any]:
+        ok = database.delete_watchlist_target(fund_code)
+        if not ok:
+            raise HTTPException(status_code=404, detail="观察池标的不存在")
+        return {"deleted": True}
 
     @app.get("/api/etf/{symbol}/minute")
     def get_etf_minute(symbol: str) -> dict[str, Any]:
         return market.get_etf_minute_series(symbol)
 
+    # ------------------------------------------------------------------
+    # Full-Market Smart Money Radar (V3: Broad ETFs + 18 Sector Hotboard + Macro ERP)
+    # ------------------------------------------------------------------
     @app.get("/api/radar")
     def get_radar(refresh: bool = False) -> dict[str, Any]:
         nt_symbols = [f"{s['etf_market']}{s['etf_code']}" for s in NATIONAL_TEAM_ETFS]
@@ -455,27 +568,54 @@ def create_app(
         histories = market.batch_get_etf_histories(nt_codes, days=750)
         mkt_flow = market.get_market_fund_flow(days=20)
         smart_money = compute_smart_money_radar(quotes, histories, mkt_flow)
-        snap = build_portfolio_snapshot(database, market, force_refresh_quotes=False)
+        sector_board = _get_sector_board(market, force_refresh=refresh)
+        erp = compute_erp_thermometer(market.get_csi300_erp_raw())
         return {
-            "data_freshness": snap["data_freshness"],
             "smart_money": smart_money,
-            "holding_signals": [
-                {
-                    "fund_code": h["fund_code"],
-                    "fund_name": h["fund_name"],
-                    "category": h["category"],
-                    "mapping_status": h["mapping_status"],
-                    "etf_code": h["etf_code"],
-                    "is_qdii": h["is_qdii"],
-                    "metrics": h["metrics"],
-                }
-                for h in snap["holdings"]
-            ],
+            "sector_board": sector_board,
+            "erp": erp,
+            "existing_sniper_codes": [t["fund_code"] for t in database.list_watchlist_targets()],
         }
 
+    # ------------------------------------------------------------------
+    # Holdings, Panoramic Single-Holding Detail, & Transactions
+    # ------------------------------------------------------------------
     @app.get("/api/catalog/search")
     def search_catalog(q: str = Query(default="")) -> dict[str, Any]:
         return {"items": market.lookup_fund_metadata(q), "templates": PORTFOLIO_TEMPLATES}
+
+    @app.get("/api/holdings/{fund_code}/detail")
+    def get_holding_detail(fund_code: str) -> dict[str, Any]:
+        snap = build_portfolio_snapshot(database, market, force_refresh_quotes=False)
+        target = next((h for h in snap["holdings"] if h["fund_code"] == fund_code), None)
+        if not target:
+            raise HTTPException(status_code=404, detail="持仓不存在")
+        hist = (
+            market.get_etf_history(target["etf_code"], days=750)
+            if target.get("etf_code") and target.get("mapping_status") != "unmapped"
+            else []
+        )
+        # Downsample 3Y chart neatly to ~180 points for snappy ECharts rendering
+        step = max(1, len(hist) // 180)
+        series = [{"date": row["date"], "close": row["close"]} for row in hist[::step]]
+        if hist and (not series or series[-1]["date"] != hist[-1]["date"]):
+            series.append({"date": hist[-1]["date"], "close": hist[-1]["close"]})
+
+        # Estimate equivalent ETF cost line & stop-profit line on chart
+        latest_px = target["metrics"]["latest_price"]
+        profit_ratio = (target["profit_pct"] / 100.0) if target["cost_amount"] > 0 else 0.0
+        est_cost_px = round(latest_px / (1.0 + profit_ratio), 4) if (latest_px > 0 and (1.0 + profit_ratio) > 0.05) else None
+        est_stop_px = round(est_cost_px * (1.0 + target["stop_profit_pct"] / 100.0), 4) if est_cost_px else None
+
+        txs = database.list_transactions(fund_code)
+        return {
+            "holding": target,
+            "price_series": series,
+            "est_cost_price": est_cost_px,
+            "est_stop_price": est_stop_px,
+            "transactions": txs,
+            "top_holdings": market.get_fund_top_holdings(fund_code),
+        }
 
     @app.get("/api/holdings/{fund_code}/penetration")
     def holding_penetration(fund_code: str) -> dict[str, Any]:
@@ -592,30 +732,32 @@ def create_app(
 
     @app.post("/api/transactions")
     def add_transaction(payload: TransactionInput) -> dict[str, Any]:
-        h = database.get_holding(payload.fund_code)
-        if not h:
+        tx_data = payload.model_dump(exclude={"sync_holding"})
+        try:
+            res = database.add_transaction_atomic(tx_data, sync_holding=payload.sync_holding)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if res is None:
             raise HTTPException(status_code=404, detail="请先将该基金添加到持仓列表")
-        tx = database.add_transaction(payload.model_dump())
-        if payload.tx_type == "buy":
-            h["cost_amount"] = round(float(h["cost_amount"]) + payload.amount, 2)
-            h["current_amount"] = round(float(h["current_amount"]) + payload.amount, 2)
-        elif payload.tx_type == "sell":
-            h["cost_amount"] = round(max(0.0, float(h["cost_amount"]) - payload.amount), 2)
-            h["current_amount"] = round(max(0.0, float(h["current_amount"]) - payload.amount), 2)
-        h["is_demo"] = 0
-        database.upsert_holding(h)
+        tx, h = res
         return {"transaction": tx, "holding": h}
 
     @app.delete("/api/transactions/{tx_id}")
-    def delete_transaction(tx_id: int) -> dict[str, Any]:
-        ok = database.delete_transaction(tx_id)
+    def delete_transaction(tx_id: int, rollback: bool = Query(default=False)) -> dict[str, Any]:
+        try:
+            ok, rolled_back = database.delete_transaction_atomic(tx_id, rollback_holding=rollback)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         if not ok:
             raise HTTPException(status_code=404, detail="流水不存在")
-        return {"deleted": True}
+        return {"deleted": True, "rolled_back": rolled_back}
 
+    # ------------------------------------------------------------------
+    # Plan, Templates, & Personal Risk Profile
+    # ------------------------------------------------------------------
     @app.get("/api/plan/templates")
     def get_templates() -> dict[str, Any]:
-        return {"templates": PORTFOLIO_TEMPLATES}
+        return {"templates": PORTFOLIO_TEMPLATES, "risk_profiles": RISK_PROFILES}
 
     @app.put("/api/plan/config")
     def update_plan_config(payload: PlanConfigInput) -> dict[str, Any]:
@@ -627,17 +769,34 @@ def create_app(
     def apply_template(template_key: str) -> dict[str, Any]:
         if template_key not in PORTFOLIO_TEMPLATES:
             raise HTTPException(status_code=404, detail="模板不存在")
-        holdings = database.list_holdings()
-        new_weights = apply_template_weights_to_holdings(holdings, template_key)
-        for h in holdings:
-            if h["fund_code"] in new_weights:
-                h["target_weight"] = new_weights[h["fund_code"]]
-                database.upsert_holding(h)
-        cfg = database.get_setting("plan_config", {})
-        cfg["template_key"] = template_key
-        database.set_setting("plan_config", cfg)
+        _, new_weights = database.apply_plan_profile_atomic(
+            plan_patch={"template_key": template_key},
+            weights_builder=lambda hs: apply_template_weights_to_holdings(hs, template_key),
+        )
         return {"applied": template_key, "weights": new_weights}
 
+    @app.post("/api/plan/risk-profile/{profile_key}")
+    def apply_risk_profile(profile_key: str) -> dict[str, Any]:
+        if profile_key not in RISK_PROFILES:
+            raise HTTPException(status_code=404, detail="风险画像不存在")
+        prof = RISK_PROFILES[profile_key]
+        cfg, _ = database.apply_plan_profile_atomic(
+            plan_patch={
+                "risk_profile": profile_key,
+                "template_key": prof["template_key"],
+                "stop_profit_pct": prof["stop_profit_pct"],
+                "trailing_stop_pct": prof["trailing_stop_pct"],
+                "max_sector_weight_pct": prof["max_sector_weight_pct"],
+                "valuation_boost_low": prof["valuation_boost_low"],
+            },
+            weights_builder=lambda hs: apply_template_weights_to_holdings(hs, prof["template_key"]),
+            stop_profit_pct=prof["stop_profit_pct"],
+        )
+        return {"applied": profile_key, "plan_config": cfg}
+
+    # ------------------------------------------------------------------
+    # News Feed (matched against both holdings & sniper watchlist!)
+    # ------------------------------------------------------------------
     @app.get("/api/news")
     def get_news(
         sentiment: str = Query(default="all"),
@@ -645,7 +804,8 @@ def create_app(
         refresh: bool = Query(default=False),
     ) -> dict[str, Any]:
         holdings = database.list_holdings()
-        user_cats = {h["category"] for h in holdings}
+        targets = database.list_watchlist_targets()
+        user_cats = {h["category"] for h in holdings} | {t["category"] for t in targets}
         raw = market.get_realtime_news(limit=45, force_refresh=refresh)
         items = classify_news_items(raw, user_cats)
         bull_cnt = sum(1 for i in items if i["sentiment"] == "bullish")
@@ -665,7 +825,7 @@ def create_app(
         }
 
     # ------------------------------------------------------------------
-    # AI Copilot & Settings endpoints
+    # AI Copilot, Influencer Opinion Verifier, & Settings
     # ------------------------------------------------------------------
     @app.get("/api/ai/config")
     def get_ai_config() -> dict[str, Any]:
@@ -720,13 +880,19 @@ def create_app(
             raise HTTPException(status_code=404, detail="未在持仓中找到该基金")
         return ai_service.run_risk_challenge(cfg, target, payload.action, payload.amount)
 
+    @app.post("/api/ai/verify-opinion")
+    def ai_verify_opinion(payload: OpinionVerifyRequest) -> dict[str, Any]:
+        cfg = database.get_setting("ai_config", {})
+        board = _get_sector_board(market, force_refresh=False)
+        return ai_service.verify_influencer_opinion(cfg, payload.opinion_text, board)
+
     @app.post("/api/ai/news-interpret")
     def ai_interpret_news(payload: NewsInterpretRequest) -> dict[str, Any]:
         cfg = database.get_setting("ai_config", {})
         cats = sorted({h["category"] for h in database.list_holdings()})
         return ai_service.interpret_news(cfg, payload.title, payload.content, cats)
 
-    # Serve production frontend static build (works both in dev and inside PyInstaller EXE)
+    # Serve production frontend static build
     frontend_dist = get_frontend_dist_dir()
     if frontend_dist.exists():
         assets_dir = frontend_dist / "assets"

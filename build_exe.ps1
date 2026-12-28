@@ -10,6 +10,13 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 Pop-Location
 
 Write-Host "[2/3] Packaging native desktop EXE with PyInstaller + PyWebView..." -ForegroundColor Cyan
+# Stop any running CompoundCompass.exe so PyInstaller can replace dist\CompoundCompass cleanly
+$running = Get-Process -Name "CompoundCompass" -ErrorAction SilentlyContinue
+if ($running) {
+    Write-Host "Closing running CompoundCompass.exe before rebuild..." -ForegroundColor Yellow
+    $running | Stop-Process -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Seconds 1
+}
 # Protect any legacy DB placed inside dist\CompoundCompass\data before PyInstaller cleans dist
 $legacyDistDb = Join-Path $root "dist\CompoundCompass\data\compass.db"
 $userDataDir = Join-Path $env:LOCALAPPDATA "CompoundCompass\data"

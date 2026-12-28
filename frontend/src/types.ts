@@ -124,6 +124,44 @@ export interface ActionPlan {
   summary: string
 }
 
+export interface SellPlanItem {
+  fund_code: string
+  fund_name: string
+  category: string
+  profit_pct: number
+  temperature: number | null
+  trigger: string
+  suggest_sell_pct: number
+  suggest_sell_amount: number
+  has_7d_fee_risk: boolean
+  fee_warning: string
+  advice: string
+}
+
+export interface SellPlan {
+  items: SellPlanItem[]
+  summary: string
+}
+
+export interface StressTest {
+  weighted_beta?: number
+  risk_tolerance_pct?: number
+  fits_tolerance: boolean
+  verdict: string
+  scenarios: { label: string; est_pct: number; est_amount: number }[]
+}
+
+export interface RiskProfileDef {
+  label: string
+  max_drawdown_tolerance: number
+  desc: string
+  template_key: string
+  stop_profit_pct: number
+  trailing_stop_pct: number
+  max_sector_weight_pct: number
+  valuation_boost_low: number
+}
+
 export interface CorrelationData {
   labels: { fund_code: string; name: string; category: string }[]
   matrix: number[][]
@@ -132,6 +170,7 @@ export interface CorrelationData {
 }
 
 export interface PlanConfig {
+  risk_profile: string
   template_key: string
   dca_budget: number
   dca_frequency: string
@@ -140,6 +179,7 @@ export interface PlanConfig {
   valuation_boost_low: number
   valuation_cut_high: number
   stop_profit_pct: number
+  trailing_stop_pct: number
   max_sector_weight_pct: number
 }
 
@@ -164,8 +204,35 @@ export interface DashboardData {
   category_breakdown: { category: string; amount: number; weight_pct: number }[]
   holdings: EnrichedHolding[]
   action_plan: ActionPlan
+  sell_plan: SellPlan
+  stress_test: StressTest
+  risk_profiles: Record<string, RiskProfileDef>
   correlation: CorrelationData
   plan_config: PlanConfig
+}
+
+export interface TransactionRecord {
+  id: number
+  fund_code: string
+  tx_date: string
+  tx_type: 'buy' | 'sell' | 'dividend'
+  amount: number
+  shares: number
+  nav: number
+  fee: number
+  notes: string
+  synced_holding?: number
+  cost_delta?: number | null
+  curr_delta?: number | null
+}
+
+export interface HoldingDetail {
+  holding: EnrichedHolding
+  price_series: { date: string; close: number }[]
+  est_cost_price: number | null
+  est_stop_price: number | null
+  transactions: TransactionRecord[]
+  top_holdings: { stock_code: string; stock_name: string; weight_pct: number; quarter: string }[]
 }
 
 export interface WatchlistItem {
@@ -189,11 +256,31 @@ export interface WatchlistItem {
   alert_tone: string
 }
 
+export interface SniperTarget {
+  id: number
+  fund_code: string
+  fund_name: string
+  category: string
+  etf_code: string
+  etf_market: string
+  etf_name: string
+  etf_symbol: string
+  target_temp_below: number
+  target_vol_ratio: number
+  notes: string
+  live_quote: LiveQuote | null
+  temperature: number | null
+  volume_ratio: number
+  triggered: boolean
+  trigger_reason: string
+}
+
 export interface WatchlistData {
   trading_window: TradingWindow
   data_freshness: DataFreshness
   summary: DashboardData['summary']
   items: WatchlistItem[]
+  sniper_targets: SniperTarget[]
   alerts: { fund_name: string; text: string; tone: string }[]
 }
 
@@ -213,25 +300,63 @@ export interface BroadETFStatus {
   price: number
   change_pct: number
   turnover_yi: number
+  projected_turnover_yi: number
   avg_turnover_20d_yi: number
   volume_ratio: number
   recent_5d_surge_days: number
-  temperature: number
+  temperature: number | null
   status: string
   tone: string
 }
 
+export interface SectorHotItem {
+  etf_code: string
+  symbol: string
+  name: string
+  sector: string
+  alipay_code: string
+  alipay_name: string
+  price: number
+  change_1d_pct: number
+  return_5d_pct: number
+  return_20d_pct: number
+  turnover_yi: number
+  projected_turnover_yi: number
+  volume_ratio: number
+  temperature: number | null
+  tag: string
+  tone: string
+  risk_flag?: string
+}
+
+export interface ERPSnapshot {
+  available: boolean
+  csi300_pe: number
+  csi300_div_yield_pct: number
+  bond_10y_yield_pct: number
+  earnings_yield_pct?: number
+  erp_pct: number | null
+  dividend_spread_pct?: number
+  pe_date: string
+  bond_source: string
+  zone: string
+  tone: string
+  advice: string
+}
+
 export interface RadarData {
-  data_freshness: DataFreshness
   smart_money: {
     radar_score: number
     verdict: string
     verdict_tone: string
     explanation: string
     basket_turnover_yi: number
+    basket_projected_turnover_yi: number
     basket_avg_turnover_yi: number
     basket_volume_ratio: number
-    avg_broad_temperature: number
+    intraday_progress_pct: number
+    is_intraday_projected: boolean
+    avg_broad_temperature: number | null
     super_5d_net_yi: number
     main_5d_net_yi: number
     latest_flow_date: string
@@ -245,15 +370,9 @@ export interface RadarData {
       super_net_yi: number
     }[]
   }
-  holding_signals: {
-    fund_code: string
-    fund_name: string
-    category: string
-    mapping_status: string
-    etf_code: string
-    is_qdii: boolean
-    metrics: ETFMetrics
-  }[]
+  sector_board: SectorHotItem[]
+  erp: ERPSnapshot
+  existing_sniper_codes?: string[]
 }
 
 export interface NewsItem {

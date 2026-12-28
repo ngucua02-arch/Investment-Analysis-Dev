@@ -1,8 +1,19 @@
 import { useEffect, useMemo, useState } from 'react'
 import type { EChartsOption } from 'echarts'
-import { Plus, Trash2, Layers, Sliders, Search, CheckCircle2, RotateCcw, Pencil, AlertTriangle } from 'lucide-react'
+import {
+  Plus,
+  Trash2,
+  Sliders,
+  Search,
+  CheckCircle2,
+  RotateCcw,
+  Pencil,
+  AlertTriangle,
+  Eye,
+  Undo2,
+} from 'lucide-react'
 import { api, fmtMoney, fmtPct, toneColor } from '../api'
-import type { CatalogItem, DashboardData, EnrichedHolding, PlanConfig, ThemeMode } from '../types'
+import type { CatalogItem, DashboardData, EnrichedHolding, HoldingDetail, PlanConfig, ThemeMode } from '../types'
 import { EChartBox } from './EChartBox'
 import { HelpTip } from './HelpTip'
 
@@ -28,6 +39,11 @@ export function PlanPortfolioPage({ data, theme, onReload }: Props) {
   const [savingHolding, setSavingHolding] = useState(false)
   const [statusMsg, setStatusMsg] = useState('')
 
+  // Single-holding Panoramic Detail Drawer (NEW V3)
+  const [detailCode, setDetailCode] = useState<string | null>(null)
+  const [detailLoading, setDetailLoading] = useState(false)
+  const [detailData, setDetailData] = useState<HoldingDetail | null>(null)
+
   // Inline Edit Modal state
   const [editing, setEditing] = useState<EnrichedHolding | null>(null)
   const [editForm, setEditForm] = useState({
@@ -42,18 +58,12 @@ export function PlanPortfolioPage({ data, theme, onReload }: Props) {
   })
   const [savingEdit, setSavingEdit] = useState(false)
 
-  // Quick transaction inline state
+  // Quick transaction inline state (with V3 sync_holding mode!)
   const [txFundCode, setTxFundCode] = useState('')
   const [txType, setTxType] = useState<'buy' | 'sell'>('buy')
   const [txAmount, setTxAmount] = useState('1000')
   const [txDate, setTxDate] = useState(() => new Date().toISOString().slice(0, 10))
-
-  // Top holdings penetration drawer
-  const [penCode, setPenCode] = useState<string | null>(null)
-  const [penLoading, setPenLoading] = useState(false)
-  const [penRows, setPenRows] = useState<
-    { stock_code: string; stock_name: string; weight_pct: number; quarter: string }[]
-  >([])
+  const [txSyncHolding, setTxSyncHolding] = useState(true)
 
   // Plan config form
   const [planForm, setPlanForm] = useState<PlanConfig>(data.plan_config)
@@ -72,6 +82,17 @@ export function PlanPortfolioPage({ data, theme, onReload }: Props) {
     }, 200)
     return () => window.clearTimeout(timer)
   }, [searchQuery])
+
+  const loadDetail = async (code: string) => {
+    setDetailCode(code)
+    setDetailLoading(true)
+    try {
+      const res = await api.getHoldingDetail(code)
+      setDetailData(res)
+    } finally {
+      setDetailLoading(false)
+    }
+  }
 
   const openEditModal = (h: EnrichedHolding) => {
     setTxFundCode('')
@@ -107,6 +128,7 @@ export function PlanPortfolioPage({ data, theme, onReload }: Props) {
       setStatusMsg(`已更新 ${editing.fund_code} 的持仓与关联 ETF 设置`)
       setEditing(null)
       onReload(true)
+      if (detailCode === editing.fund_code) loadDetail(editing.fund_code)
     } catch (err) {
       setStatusMsg(`更新失败（如刚记过账请重新打开编辑）：${String(err)}`)
       onReload(false)
@@ -141,7 +163,7 @@ export function PlanPortfolioPage({ data, theme, onReload }: Props) {
         target_weight: Number(targetWeight) || 15,
         stop_profit_pct: Number(stopProfit) || 25,
       })
-      setStatusMsg(`已保存持仓 ${code}，正在直连更新近 3 年行情与定投清单...`)
+      setStatusMsg(`已保存持仓 ${code}，正在同步近 3 年行情与定投清单...`)
       setSelectedFund(null)
       setSearchQuery('')
       onReload(true)
@@ -154,22 +176,11 @@ export function PlanPortfolioPage({ data, theme, onReload }: Props) {
 
   const handleDeleteHolding = async (code: string) => {
     await api.deleteHolding(code)
+    if (detailCode === code) {
+      setDetailCode(null)
+      setDetailData(null)
+    }
     onReload(false)
-  }
-
-  const handleViewPenetration = async (code: string) => {
-    if (penCode === code) {
-      setPenCode(null)
-      return
-    }
-    setPenCode(code)
-    setPenLoading(true)
-    try {
-      const res = await api.getPenetration(code)
-      setPenRows(res.top_holdings)
-    } finally {
-      setPenLoading(false)
-    }
   }
 
   const handleAddTx = async (e: React.FormEvent) => {
@@ -180,10 +191,24 @@ export function PlanPortfolioPage({ data, theme, onReload }: Props) {
       tx_date: txDate,
       tx_type: txType,
       amount: Number(txAmount) || 0,
+      sync_holding: txSyncHolding,
     })
+    const code = txFundCode
     setTxFundCode('')
-    setStatusMsg('已记录交易流水并自动更新持仓、7天赎回费提醒与真实 XIRR')
+    setStatusMsg(
+      txSyncHolding
+        ? '已记账并按比例精确更新持仓成本、市值与真实 XIRR'
+        : '已补录历史流水（未重复修改当前持仓金额），XIRR 已重算',
+    )
     onReload(false)
+    if (detailCode === code) loadDetail(code)
+  }
+
+  const handleDeleteTx = async (txId: number, rollback: boolean) => {
+    await api.deleteTransaction(txId, rollback)
+    setStatusMsg(rollback ? '已撤销流水并同步回滚持仓金额' : '已删除流水记录')
+    onReload(false)
+    if (detailCode) loadDetail(detailCode)
   }
 
   const handleSavePlan = async (e: React.FormEvent) => {
@@ -191,7 +216,7 @@ export function PlanPortfolioPage({ data, theme, onReload }: Props) {
     setSavingPlan(true)
     try {
       await api.updatePlanConfig(planForm)
-      setStatusMsg('复利计划参数已更新，本期操作清单已重新计算')
+      setStatusMsg('复利计划参数已更新，本期买入/止盈清单已重算')
       onReload(false)
     } finally {
       setSavingPlan(false)
@@ -200,11 +225,65 @@ export function PlanPortfolioPage({ data, theme, onReload }: Props) {
 
   const handleApplyTemplate = async (key: string) => {
     await api.applyTemplate(key)
-    setStatusMsg(`已按「${templates[key]?.name || key}」模板自动重算各持仓目标仓位`)
+    setStatusMsg(`已按「${templates[key]?.name || key}」模板重算各持仓目标占比`)
     onReload(false)
   }
 
   const isDark = theme === 'dark'
+
+  const detailChartOption: EChartsOption = useMemo(() => {
+    const pts = detailData?.price_series || []
+    const costPx = detailData?.est_cost_price
+    const stopPx = detailData?.est_stop_price
+    const textColor = isDark ? '#aeb8c7' : '#4a5565'
+    const gridBorder = isDark ? 'rgba(235,240,248,0.08)' : 'rgba(18,24,32,0.08)'
+    const markLines: { yAxis: number; name: string; lineStyle: { color: string; type: 'dashed' } }[] = []
+    if (costPx) {
+      markLines.push({ yAxis: costPx, name: `估算成本线 ${costPx}`, lineStyle: { color: '#629fd4', type: 'dashed' } })
+    }
+    if (stopPx) {
+      markLines.push({ yAxis: stopPx, name: `止盈目标线 ${stopPx}`, lineStyle: { color: '#e26464', type: 'dashed' } })
+    }
+    return {
+      tooltip: {
+        trigger: 'axis',
+        backgroundColor: isDark ? '#181f2a' : '#ffffff',
+        borderColor: gridBorder,
+        textStyle: { color: isDark ? '#edf1f7' : '#121820', fontSize: 12 },
+      },
+      grid: { left: 10, right: 24, top: 24, bottom: 24, containLabel: true },
+      xAxis: {
+        type: 'category',
+        data: pts.map((p) => p.date),
+        axisLine: { lineStyle: { color: gridBorder } },
+        axisLabel: { color: textColor, fontSize: 11 },
+      },
+      yAxis: {
+        type: 'value',
+        scale: true,
+        splitLine: { lineStyle: { color: gridBorder, type: 'dashed' } },
+        axisLabel: { color: textColor, fontSize: 11 },
+      },
+      series: [
+        {
+          name: '关联ETF走势',
+          type: 'line',
+          data: pts.map((p) => p.close),
+          showSymbol: false,
+          lineStyle: { width: 2, color: isDark ? '#cfa968' : '#0f5c45' },
+          markLine: markLines.length
+            ? {
+                silent: true,
+                symbol: 'none',
+                label: { formatter: '{b}', color: textColor, fontSize: 11 },
+                data: markLines,
+              }
+            : undefined,
+        },
+      ],
+    }
+  }, [detailData, isDark])
+
   const corrOption: EChartsOption = useMemo(() => {
     const { labels, matrix } = data.correlation
     const shortNames = labels.map((l) =>
@@ -215,9 +294,7 @@ export function PlanPortfolioPage({ data, theme, onReload }: Props) {
     )
     const points: [number, number, number][] = []
     matrix.forEach((row, i) => {
-      row.forEach((v, j) => {
-        points.push([j, i, v])
-      })
+      row.forEach((v, j) => points.push([j, i, v]))
     })
     const textColor = isDark ? '#aeb8c7' : '#4a5565'
     return {
@@ -256,13 +333,7 @@ export function PlanPortfolioPage({ data, theme, onReload }: Props) {
             : ['#d7efe6', '#f2f2ec', '#f0cf9b', '#d97a7a'],
         },
       },
-      series: [
-        {
-          type: 'heatmap',
-          data: points,
-          label: { show: true, color: isDark ? '#edf1f7' : '#121820', fontSize: 11 },
-        },
-      ],
+      series: [{ type: 'heatmap', data: points, label: { show: true, color: isDark ? '#edf1f7' : '#121820', fontSize: 11 } }],
     }
   }, [data.correlation, isDark])
 
@@ -278,13 +349,13 @@ export function PlanPortfolioPage({ data, theme, onReload }: Props) {
         </div>
       )}
 
-      {/* Section 1: Add Alipay Off-Market ETF Holding (Full 20,000+ CN Fund Search) */}
+      {/* Section 1: Add Alipay Holding with Instant Mapping Preview */}
       <section className="surface-panel p-6">
         <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
           <div>
-            <h2 className="text-base font-semibold m-0">30 秒极速录入支付宝场外基金（覆盖全市场 2 万+ 公募基金）</h2>
+            <h2 className="text-base font-semibold m-0">30 秒录入支付宝场外基金（覆盖全市场 2 万+ 公募基金）</h2>
             <p className="text-xs mt-1 mb-0" style={{ color: 'var(--text-secondary)' }}>
-              输入任意 6 位基金代码（如 021533、110020）或名称/拼音，自动识别官方全称与 A/C 类；若系统未匹配到对应场内 ETF，绝不乱匹配，可点击编辑手动绑定。
+              输入任意 6 位基金代码或名称，选中后立即预览系统识别的官方名称与对应场内 ETF，确认无误再保存。
             </p>
           </div>
           {data.holdings.length === 0 && (
@@ -356,6 +427,24 @@ export function PlanPortfolioPage({ data, theme, onReload }: Props) {
                 ))}
               </div>
             )}
+
+            {/* Instant mapping preview bar (eliminates post-save surprise) */}
+            {selectedFund && (
+              <div
+                className="mt-2 px-3.5 py-2 rounded-lg text-xs flex flex-wrap items-center justify-between gap-2"
+                style={{
+                  backgroundColor: selectedFund.etf_code ? 'var(--accent-soft)' : 'var(--warn-soft)',
+                  color: selectedFund.etf_code ? 'var(--accent)' : 'var(--warn)',
+                }}
+              >
+                <span>
+                  已识别：<strong>{selectedFund.fund_name}</strong>（{selectedFund.share_class}类 · {selectedFund.category}）
+                  {selectedFund.etf_code
+                    ? ` → 将自动关联场内 ${selectedFund.etf_code} ${selectedFund.etf_name}`
+                    : ' → 暂无自动匹配的场内 ETF（保存后可点「编辑」手动绑定）'}
+                </span>
+              </div>
+            )}
           </div>
 
           <div className="grid grid-cols-2 lg:grid-cols-5 gap-3 items-end">
@@ -421,12 +510,12 @@ export function PlanPortfolioPage({ data, theme, onReload }: Props) {
         </form>
       </section>
 
-      {/* Section 2: Current Holdings Table */}
+      {/* Section 2: Holdings Table + Panoramic Single-Holding Detail + Accounting */}
       <section className="surface-panel p-6">
         <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
           <h2 className="text-base font-semibold m-0">当前支付宝持仓清单（{data.holdings.length} 只）</h2>
           <span className="text-xs" style={{ color: 'var(--text-muted)' }}>
-            点「编辑」随时修正金额或手动绑定场内 ETF 代码；点「记一笔」提升 XIRR 与 7 天赎回费检测精度
+            点「全景」看近3年走势+成本/止盈线+历史流水与重仓股；点「记一笔」精确记账或补录历史
           </span>
         </div>
 
@@ -440,7 +529,7 @@ export function PlanPortfolioPage({ data, theme, onReload }: Props) {
                 <th className="py-2.5 px-3 font-medium text-right whitespace-nowrap">占比 / 目标</th>
                 <th className="py-2.5 px-3 font-medium text-right whitespace-nowrap">
                   风险平价
-                  <HelpTip text="按各只基金的波动率倒数算出的参考配比：波动越小的稳健资产权重越高，波动越大的行业基权重越低，帮助你平滑组合大跌风险。" />
+                  <HelpTip text="按波动率倒数算出的稳健参考配比：波动小的稳健资产权重高，高波动行业基权重低。" />
                 </th>
                 <th className="py-2.5 pl-3 font-medium text-right whitespace-nowrap">操作</th>
               </tr>
@@ -461,7 +550,6 @@ export function PlanPortfolioPage({ data, theme, onReload }: Props) {
                           <span
                             className="text-xs px-1.5 py-0.5 rounded"
                             style={{ color: 'var(--warn)', backgroundColor: 'var(--warn-soft)' }}
-                            title="最近 7 天内有买入记录，赎回该部分份额支付宝会收 1.5% 惩罚费"
                           >
                             7天赎回费期
                           </span>
@@ -472,7 +560,7 @@ export function PlanPortfolioPage({ data, theme, onReload }: Props) {
                         {isUnmapped ? (
                           <span className="inline-flex items-center gap-1 font-medium">
                             <AlertTriangle size={11} />
-                            未关联场内 ETF（请点右侧编辑绑定）
+                            未关联场内 ETF（请点编辑绑定）
                           </span>
                         ) : (
                           `场内 ${h.etf_code} (${h.etf_name})`
@@ -503,19 +591,20 @@ export function PlanPortfolioPage({ data, theme, onReload }: Props) {
                     <td className="py-3 pl-3 text-right whitespace-nowrap space-x-1.5">
                       <button
                         type="button"
+                        onClick={() => (detailCode === h.fund_code ? setDetailCode(null) : loadDetail(h.fund_code))}
+                        className="btn-secondary px-2.5 py-1 text-xs inline-flex items-center gap-1"
+                        style={detailCode === h.fund_code ? { borderColor: 'var(--accent)', color: 'var(--accent)' } : undefined}
+                      >
+                        <Eye size={12} />
+                        全景
+                      </button>
+                      <button
+                        type="button"
                         onClick={() => openEditModal(h)}
                         className="btn-secondary px-2.5 py-1 text-xs inline-flex items-center gap-1"
                       >
                         <Pencil size={12} />
                         编辑
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleViewPenetration(h.fund_code)}
-                        className="btn-secondary px-2.5 py-1 text-xs inline-flex items-center gap-1"
-                      >
-                        <Layers size={12} />
-                        穿透
                       </button>
                       <button
                         type="button"
@@ -544,6 +633,170 @@ export function PlanPortfolioPage({ data, theme, onReload }: Props) {
           </table>
         </div>
 
+        {/* Panoramic Single-Holding Card (NEW V3: 3Y Chart + Cost/Stop Lines + History Tx + Penetration) */}
+        {detailCode && (
+          <div
+            className="mt-5 p-5 rounded-xl space-y-5"
+            style={{ backgroundColor: 'var(--bg-elevated)', border: '1px solid var(--accent)' }}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-base font-semibold m-0">
+                  单只持仓全景体检：{detailData?.holding.fund_name || detailCode}
+                </h3>
+                {detailData && (
+                  <div className="text-xs mt-1" style={{ color: 'var(--text-secondary)' }}>
+                    3年水温 {detailData.holding.metrics.temperature ?? '待确认'}° · 距止盈目标线（+{detailData.holding.stop_profit_pct}%）还差{' '}
+                    <strong className="num">
+                      {Math.max(0, detailData.holding.stop_profit_pct - detailData.holding.profit_pct).toFixed(1)}%
+                    </strong>
+                    {' · '}
+                    {detailData.holding.metrics.beginner_advice}
+                  </div>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => setDetailCode(null)}
+                className="btn-secondary px-3 py-1 text-xs"
+              >
+                收起全景
+              </button>
+            </div>
+
+            {detailLoading ? (
+              <div className="text-sm py-6 text-center" style={{ color: 'var(--text-muted)' }}>
+                正在加载近 3 年走势、重仓穿透与历史交易流水...
+              </div>
+            ) : detailData ? (
+              <>
+                {detailData.price_series.length > 0 && (
+                  <div>
+                    <div className="text-xs mb-1.5" style={{ color: 'var(--text-muted)' }}>
+                      关联场内 ETF 近 3 年走势（蓝虚线=估算个人成本线，红虚线=止盈目标线）
+                    </div>
+                    <EChartBox option={detailChartOption} height={220} />
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                  {/* Historical Transactions with Rollback Delete (FIXED V2 BUG!) */}
+                  <div className="surface-subtle p-4 space-y-2.5">
+                    <div className="text-sm font-semibold">
+                      历史交易流水（{detailData.transactions.length} 笔，支持纠错撤销）
+                    </div>
+                    {detailData.transactions.length === 0 ? (
+                      <div className="text-xs" style={{ color: 'var(--text-muted)' }}>
+                        暂无流水记录，点击「记一笔」可补录历史定投提升 XIRR 精确度。
+                      </div>
+                    ) : (
+                      <div className="space-y-1.5 max-h-48 overflow-y-auto">
+                        {(() => {
+                          const latestSyncedId = detailData.transactions.reduce<number | null>(
+                            (maxId, t) =>
+                              t.synced_holding !== 0 && t.cost_delta != null && t.curr_delta != null
+                                ? Math.max(maxId ?? -1, t.id)
+                                : maxId,
+                            null,
+                          )
+                          return detailData.transactions.map((tx) => {
+                            const canRollback =
+                              tx.synced_holding !== 0 &&
+                              tx.cost_delta != null &&
+                              tx.curr_delta != null &&
+                              tx.id === latestSyncedId
+                            return (
+                              <div
+                                key={tx.id}
+                                className="flex items-center justify-between gap-2 text-xs px-2.5 py-2 rounded-lg"
+                                style={{ backgroundColor: 'var(--bg-surface)' }}
+                              >
+                                <div className="num flex items-center gap-1.5 flex-wrap">
+                                  <span
+                                    className="font-semibold"
+                                    style={{ color: tx.tx_type === 'buy' ? 'var(--up)' : 'var(--down)' }}
+                                  >
+                                    {tx.tx_type === 'buy' ? '买入' : tx.tx_type === 'sell' ? '卖出' : '分红'}
+                                  </span>
+                                  <span>{tx.tx_date}</span>
+                                  <span className="font-semibold">{fmtMoney(tx.amount)}</span>
+                                  {tx.synced_holding === 0 && (
+                                    <span
+                                      className="px-1.5 py-0.5 rounded text-[10px]"
+                                      style={{ backgroundColor: 'var(--bg-muted)', color: 'var(--text-muted)' }}
+                                    >
+                                      历史补录
+                                    </span>
+                                  )}
+                                  {tx.synced_holding !== 0 && tx.cost_delta == null && (
+                                    <span
+                                      className="px-1.5 py-0.5 rounded text-[10px]"
+                                      style={{ backgroundColor: 'var(--bg-muted)', color: 'var(--text-muted)' }}
+                                    >
+                                      旧版流水
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="flex items-center gap-1.5">
+                                  {canRollback && (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleDeleteTx(tx.id, true)}
+                                      className="btn-secondary px-2 py-0.5 text-xs inline-flex items-center gap-1"
+                                      title="撤销最新一笔同步交易并精确回滚持仓成本与现值"
+                                    >
+                                      <Undo2 size={11} />
+                                      撤销回滚
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() => handleDeleteTx(tx.id, false)}
+                                    className="btn-secondary px-2 py-0.5 text-xs"
+                                    style={{ color: 'var(--up)' }}
+                                    title="仅删流水记录，不改当前市值"
+                                  >
+                                    仅删
+                                  </button>
+                                </div>
+                              </div>
+                            )
+                          })
+                        })()}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Top 10 Stock Penetration */}
+                  <div className="surface-subtle p-4 space-y-2.5">
+                    <div className="text-sm font-semibold">底层前十大股票穿透</div>
+                    {detailData.top_holdings.length === 0 ? (
+                      <div className="text-xs" style={{ color: 'var(--text-muted)' }}>
+                        联接基金/黄金/债基主要持有目标场内 ETF 份额或债券，季报不单列个股明细。
+                      </div>
+                    ) : (
+                      <div className="grid grid-cols-2 gap-1.5">
+                        {detailData.top_holdings.map((r) => (
+                          <div
+                            key={r.stock_code}
+                            className="px-2.5 py-1.5 rounded-lg text-xs flex justify-between"
+                            style={{ backgroundColor: 'var(--bg-surface)' }}
+                          >
+                            <span className="truncate">{r.stock_name}</span>
+                            <span className="num" style={{ color: 'var(--text-muted)' }}>
+                              {r.weight_pct}%
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </>
+            ) : null}
+          </div>
+        )}
+
         {/* Inline Edit Holding Panel */}
         {editing && (
           <form
@@ -552,9 +805,7 @@ export function PlanPortfolioPage({ data, theme, onReload }: Props) {
             style={{ backgroundColor: 'var(--bg-elevated)', border: '1px solid var(--accent)' }}
           >
             <div className="flex items-center justify-between">
-              <div className="text-sm font-semibold">
-                编辑持仓与关联 ETF：{editing.fund_code}
-              </div>
+              <div className="text-sm font-semibold">编辑持仓与关联 ETF：{editing.fund_code}</div>
               <button
                 type="button"
                 onClick={() => setEditing(null)}
@@ -595,14 +846,14 @@ export function PlanPortfolioPage({ data, theme, onReload }: Props) {
               </div>
               <div>
                 <label className="block text-xs mb-1" style={{ color: 'var(--text-muted)' }}>
-                  对应场内 ETF 代码（6位，如 159516）
+                  对应场内 ETF 代码（6位）
                 </label>
                 <input
                   type="text"
                   maxLength={6}
                   value={editForm.etf_code}
                   onChange={(e) => setEditForm({ ...editForm, etf_code: e.target.value })}
-                  placeholder="留空则标记待确认"
+                  placeholder="如 159516，留空标待确认"
                   className="input-field w-full num"
                 />
               </div>
@@ -666,110 +917,95 @@ export function PlanPortfolioPage({ data, theme, onReload }: Props) {
           </form>
         )}
 
-        {/* Inline Quick Transaction Form */}
+        {/* Inline Quick Transaction Form (FIXED: Distinguish live trade vs historical backfill!) */}
         {txFundCode && (
           <form
             onSubmit={handleAddTx}
-            className="mt-4 p-4 rounded-xl flex flex-wrap items-end gap-3"
+            className="mt-4 p-4 rounded-xl space-y-3"
             style={{ backgroundColor: 'var(--bg-subtle)' }}
           >
-            <div className="text-sm font-medium w-full">
-              记录交易流水：{txFundCode}（自动同步成本、市值、7天赎回费状态与真实 XIRR）
+            <div className="text-sm font-semibold">
+              记录交易流水：{txFundCode}（卖出自动按比例扣成本，确保剩余收益率准确）
             </div>
-            <div>
-              <label className="block text-xs mb-1" style={{ color: 'var(--text-muted)' }}>
-                方向
+            <div className="flex flex-wrap gap-4 text-xs">
+              <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                <input
+                  type="radio"
+                  name="txSyncMode"
+                  checked={txSyncHolding}
+                  onChange={() => setTxSyncHolding(true)}
+                />
+                <span>今日新操作（同步加减当前持仓市值与成本）</span>
               </label>
-              <select
-                value={txType}
-                onChange={(e) => setTxType(e.target.value as 'buy' | 'sell')}
-                className="input-field"
-              >
-                <option value="buy">定投 / 申购买入</option>
-                <option value="sell">止盈 / 赎回卖出</option>
-              </select>
-            </div>
-            <div>
-              <label className="block text-xs mb-1" style={{ color: 'var(--text-muted)' }}>
-                金额 (元)
+              <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                <input
+                  type="radio"
+                  name="txSyncMode"
+                  checked={!txSyncHolding}
+                  onChange={() => setTxSyncHolding(false)}
+                />
+                <span>补录历史流水（仅用于算真实 XIRR，不重复加当前市值）</span>
               </label>
-              <input
-                type="number"
-                value={txAmount}
-                onChange={(e) => setTxAmount(e.target.value)}
-                className="input-field num w-32"
-                required
-              />
             </div>
-            <div>
-              <label className="block text-xs mb-1" style={{ color: 'var(--text-muted)' }}>
-                交易日期
-              </label>
-              <input
-                type="date"
-                value={txDate}
-                onChange={(e) => setTxDate(e.target.value)}
-                className="input-field num"
-                required
-              />
-            </div>
-            <button type="submit" className="btn-primary px-4 py-2 text-sm">
-              确认记账
-            </button>
-          </form>
-        )}
-
-        {/* Top Holdings Penetration Panel */}
-        {penCode && (
-          <div
-            className="mt-4 p-4 rounded-xl"
-            style={{ backgroundColor: 'var(--bg-elevated)', border: '1px solid var(--border-hairline)' }}
-          >
-            <div className="flex items-center justify-between mb-2">
-              <div className="text-sm font-semibold">底层前十大股票穿透（基金代码 {penCode}）</div>
-              <button
-                type="button"
-                onClick={() => setPenCode(null)}
-                className="text-xs bg-transparent border-0 cursor-pointer"
-                style={{ color: 'var(--text-muted)' }}
-              >
-                收起
+            <div className="flex flex-wrap items-end gap-3">
+              <div>
+                <label className="block text-xs mb-1" style={{ color: 'var(--text-muted)' }}>
+                  方向
+                </label>
+                <select
+                  value={txType}
+                  onChange={(e) => setTxType(e.target.value as 'buy' | 'sell')}
+                  className="input-field"
+                >
+                  <option value="buy">定投 / 申购买入</option>
+                  <option value="sell">止盈 / 赎回卖出</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs mb-1" style={{ color: 'var(--text-muted)' }}>
+                  金额 (元)
+                </label>
+                <input
+                  type="number"
+                  value={txAmount}
+                  onChange={(e) => setTxAmount(e.target.value)}
+                  className="input-field num w-32"
+                  required
+                />
+              </div>
+              <div>
+                <label className="block text-xs mb-1" style={{ color: 'var(--text-muted)' }}>
+                  交易日期
+                </label>
+                <input
+                  type="date"
+                  value={txDate}
+                  onChange={(e) => setTxDate(e.target.value)}
+                  className="input-field num"
+                  required
+                />
+              </div>
+              <button type="submit" className="btn-primary px-4 py-2 text-sm">
+                确认记账
+              </button>
+              <button type="button" onClick={() => setTxFundCode('')} className="btn-secondary px-3 py-2 text-sm">
+                取消
               </button>
             </div>
-            {penLoading ? (
-              <div className="text-xs" style={{ color: 'var(--text-muted)' }}>
-                正在直连抓取最新季报重仓股...
-              </div>
-            ) : penRows.length === 0 ? (
-              <div className="text-xs" style={{ color: 'var(--text-muted)' }}>
-                该基金为联接基金/黄金/债基或暂未披露股票明细（联接基金底层主要持有对应场内 ETF 份额）。
-              </div>
-            ) : (
-              <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
-                {penRows.map((r) => (
-                  <div key={r.stock_code} className="surface-subtle px-3 py-2 text-xs">
-                    <div className="font-medium truncate">{r.stock_name}</div>
-                    <div className="num mt-0.5" style={{ color: 'var(--text-muted)' }}>
-                      {r.stock_code} · {r.weight_pct}%
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
+          </form>
         )}
       </section>
 
-      {/* Section 3: Compounding Plan Templates + Budget Parameters + Correlation Heatmap */}
+      {/* Section 3: Plan Templates + Parameters + Correlation Heatmap */}
       <section className="grid grid-cols-1 lg:grid-cols-2 gap-5">
         <div className="surface-panel p-6 space-y-5">
           <div>
             <h2 className="text-base font-semibold m-0 flex items-center gap-2">
               <Sliders size={16} style={{ color: 'var(--accent)' }} />
-              智能定投 & 经典资产配置模板
+              智能定投、止盈线与经典模板
             </h2>
             <p className="text-xs mt-1 mb-0" style={{ color: 'var(--text-secondary)' }}>
-              系统已内置预算不超支校准与高波动行业仓位上限护栏，防止新手追高或重仓单一赛道。
+              预算严格不超支，固收债基作为压舱石不按股票泡沫停投，高波动行业严守单仓上限。
             </p>
           </div>
 
@@ -834,19 +1070,7 @@ export function PlanPortfolioPage({ data, theme, onReload }: Props) {
             </div>
             <div>
               <label className="block text-xs mb-1" style={{ color: 'var(--text-muted)' }}>
-                低位适度多投倍数 (如 1.4)
-              </label>
-              <input
-                type="number"
-                step="0.1"
-                value={planForm.valuation_boost_low}
-                onChange={(e) => setPlanForm({ ...planForm, valuation_boost_low: Number(e.target.value) })}
-                className="input-field w-full num"
-              />
-            </div>
-            <div>
-              <label className="block text-xs mb-1" style={{ color: 'var(--text-muted)' }}>
-                默认止盈线 (%)
+                目标止盈线 (%)
               </label>
               <input
                 type="number"
@@ -856,24 +1080,35 @@ export function PlanPortfolioPage({ data, theme, onReload }: Props) {
                 className="input-field w-full num"
               />
             </div>
+            <div>
+              <label className="block text-xs mb-1" style={{ color: 'var(--text-muted)' }}>
+                移动回撤止盈阈值 (%)
+              </label>
+              <input
+                type="number"
+                step="1"
+                value={planForm.trailing_stop_pct ?? 8}
+                onChange={(e) => setPlanForm({ ...planForm, trailing_stop_pct: Number(e.target.value) })}
+                className="input-field w-full num"
+              />
+            </div>
             <div className="col-span-2">
               <button type="submit" disabled={savingPlan} className="btn-primary w-full py-2 text-sm">
-                {savingPlan ? '保存并重算中...' : '保存定投参数并刷新操作清单'}
+                {savingPlan ? '保存并重算中...' : '保存计划并刷新买入/卖出清单'}
               </button>
             </div>
           </form>
         </div>
 
-        {/* Correlation Matrix Heatmap */}
         <div className="surface-panel p-6">
           <h2 className="text-base font-semibold m-0">持仓相关性热力图（越接近 0 越抗跌）</h2>
           <p className="text-xs mt-1 mb-3" style={{ color: 'var(--text-secondary)' }}>
-            数值接近 1 表示两只基金同涨同跌；配置低相关或负相关资产（如黄金、国债、海外）能大幅平滑回撤。
+            数值接近 1 表示两只基金同涨同跌；配置低相关或负相关资产（黄金、国债、海外）能显著平滑回撤。
           </p>
           {data.correlation.matrix.length >= 2 ? (
-            <EChartBox option={corrOption} height={310} />
+            <EChartBox option={corrOption} height={320} />
           ) : (
-            <div className="h-[310px] flex items-center justify-center text-sm" style={{ color: 'var(--text-muted)' }}>
+            <div className="h-[320px] flex items-center justify-center text-sm" style={{ color: 'var(--text-muted)' }}>
               添加至少 2 只已关联场内 ETF 的持仓后自动生成相关性热力图
             </div>
           )}

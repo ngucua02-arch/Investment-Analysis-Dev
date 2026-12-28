@@ -63,6 +63,24 @@ class Database:
         finally:
             conn.close()
 
+    @contextmanager
+    def write_tx(self) -> Iterator[sqlite3.Connection]:
+        """Acquire an immediate SQLite write lock before any read to prevent lost updates and double rollbacks."""
+        conn = sqlite3.connect(str(self.db_path), timeout=15, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA foreign_keys=ON;")
+        conn.execute("BEGIN IMMEDIATE;")
+        try:
+            yield conn
+            conn.execute("COMMIT;")
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK;")
+            raise
+        finally:
+            conn.close()
+
     def _init_schema(self) -> None:
         with self.connect() as conn:
             conn.executescript(
@@ -103,6 +121,9 @@ class Database:
                     nav REAL NOT NULL DEFAULT 0,
                     fee REAL NOT NULL DEFAULT 0,
                     notes TEXT NOT NULL DEFAULT '',
+                    synced_holding INTEGER NOT NULL DEFAULT 1,
+                    cost_delta REAL,
+                    curr_delta REAL,
                     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
                 );
 
@@ -116,6 +137,20 @@ class Database:
                     cache_key TEXT PRIMARY KEY,
                     payload TEXT NOT NULL,
                     fetched_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS watchlist_targets (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    fund_code TEXT NOT NULL UNIQUE,
+                    fund_name TEXT NOT NULL,
+                    category TEXT NOT NULL DEFAULT 'A股宽基',
+                    etf_code TEXT NOT NULL DEFAULT '',
+                    etf_market TEXT NOT NULL DEFAULT '',
+                    etf_name TEXT NOT NULL DEFAULT '',
+                    target_temp_below REAL NOT NULL DEFAULT 35.0,
+                    target_vol_ratio REAL NOT NULL DEFAULT 1.5,
+                    notes TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
                 );
                 """
             )
@@ -131,10 +166,22 @@ class Database:
                 conn.execute(
                     "ALTER TABLE holdings ADD COLUMN version INTEGER NOT NULL DEFAULT 1"
                 )
+            tx_cols = {
+                row["name"] for row in conn.execute("PRAGMA table_info(transactions)").fetchall()
+            }
+            if "synced_holding" not in tx_cols:
+                conn.execute(
+                    "ALTER TABLE transactions ADD COLUMN synced_holding INTEGER NOT NULL DEFAULT 1"
+                )
+            if "cost_delta" not in tx_cols:
+                conn.execute("ALTER TABLE transactions ADD COLUMN cost_delta REAL")
+            if "curr_delta" not in tx_cols:
+                conn.execute("ALTER TABLE transactions ADD COLUMN curr_delta REAL")
 
             defaults = {
                 "plan_config": json.dumps(
                     {
+                        "risk_profile": "balanced",
                         "template_key": "balanced_growth",
                         "dca_budget": 3000.0,
                         "dca_frequency": "monthly",
@@ -143,6 +190,7 @@ class Database:
                         "valuation_boost_low": 1.4,
                         "valuation_cut_high": 0.4,
                         "stop_profit_pct": 25.0,
+                        "trailing_stop_pct": 8.0,
                         "max_sector_weight_pct": 15.0,
                     },
                     ensure_ascii=False,
@@ -325,7 +373,7 @@ class Database:
         clear_demo_tx: bool = False,
     ) -> dict[str, Any] | None:
         """Atomically update a holding with optimistic version check and optional demo tx cleanup in one transaction."""
-        with self.connect() as conn:
+        with self.write_tx() as conn:
             if expected_version is not None:
                 cur = conn.execute(
                     """
@@ -402,9 +450,259 @@ class Database:
             )
             return cur.rowcount
 
+    def add_transaction_atomic(
+        self,
+        data: dict[str, Any],
+        sync_holding: bool = True,
+    ) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        """Insert a transaction and optionally update holding cost/amount atomically under BEGIN IMMEDIATE."""
+        with self.write_tx() as conn:
+            row_h = conn.execute(
+                "SELECT * FROM holdings WHERE fund_code = ?", (data["fund_code"],)
+            ).fetchone()
+            if not row_h:
+                return None
+            h = dict(row_h)
+
+            amt = float(data["amount"])
+            curr_val = float(h["current_amount"])
+            cost_val = float(h["cost_amount"])
+            tx_type = data["tx_type"]
+            cost_delta = 0.0
+            curr_delta = 0.0
+            new_cost = cost_val
+            new_curr = curr_val
+
+            if sync_holding:
+                if tx_type == "buy":
+                    new_cost = round(cost_val + amt, 2)
+                    new_curr = round(curr_val + amt, 2)
+                elif tx_type == "sell":
+                    amt_cents = int(round(amt * 100))
+                    curr_cents = int(round(curr_val * 100))
+                    if curr_cents <= 0 or amt_cents > curr_cents:
+                        raise ValueError(
+                            f"卖出金额（¥{amt:,.2f}）超过当前持仓市值（¥{curr_val:,.2f}），请核对后再录入。"
+                        )
+                    if amt_cents == curr_cents:
+                        new_cost = 0.0
+                        new_curr = 0.0
+                    else:
+                        # Proportional cost reduction so remaining return % stays mathematically accurate
+                        sell_ratio = amt_cents / curr_cents
+                        new_cost = round(max(0.0, cost_val * (1.0 - sell_ratio)), 2)
+                        new_curr = round((curr_cents - amt_cents) / 100.0, 2)
+                else:
+                    # Cash dividend leaves holding cost and market value unchanged
+                    new_cost = cost_val
+                    new_curr = curr_val
+
+                cost_delta = round(new_cost - cost_val, 2)
+                curr_delta = round(new_curr - curr_val, 2)
+
+            tx_payload = {
+                **data,
+                "synced_holding": 1 if sync_holding else 0,
+                "cost_delta": cost_delta,
+                "curr_delta": curr_delta,
+            }
+            cur = conn.execute(
+                """
+                INSERT INTO transactions (
+                    fund_code, tx_date, tx_type, amount, shares, nav, fee, notes,
+                    synced_holding, cost_delta, curr_delta
+                )
+                VALUES (
+                    :fund_code, :tx_date, :tx_type, :amount, :shares, :nav, :fee, :notes,
+                    :synced_holding, :cost_delta, :curr_delta
+                )
+                """,
+                tx_payload,
+            )
+            tx_row = conn.execute("SELECT * FROM transactions WHERE id = ?", (cur.lastrowid,)).fetchone()
+            tx = dict(tx_row) if tx_row else tx_payload
+
+            if sync_holding:
+                was_demo = bool(h.get("is_demo", 0))
+                conn.execute(
+                    """
+                    UPDATE holdings
+                    SET cost_amount = ?, current_amount = ?, is_demo = 0, version = version + 1, updated_at = CURRENT_TIMESTAMP
+                    WHERE fund_code = ?
+                    """,
+                    (new_cost, new_curr, data["fund_code"]),
+                )
+                if was_demo:
+                    conn.execute(
+                        "DELETE FROM transactions WHERE fund_code = ? AND notes = '示例定投记录'",
+                        (data["fund_code"],),
+                    )
+                h = dict(
+                    conn.execute("SELECT * FROM holdings WHERE fund_code = ?", (data["fund_code"],)).fetchone()
+                )
+            return tx, h
+
+    def delete_transaction_atomic(self, tx_id: int, rollback_holding: bool = False) -> tuple[bool, bool]:
+        """Delete a transaction atomically under BEGIN IMMEDIATE; only the latest synced tx with recorded deltas may roll back holdings."""
+        with self.write_tx() as conn:
+            row = conn.execute("SELECT * FROM transactions WHERE id = ?", (tx_id,)).fetchone()
+            if not row:
+                return False, False
+            tx = dict(row)
+
+            will_rollback = False
+            if rollback_holding and int(tx.get("synced_holding", 1)) == 1:
+                saved_cost_delta = tx.get("cost_delta")
+                saved_curr_delta = tx.get("curr_delta")
+                if saved_cost_delta is None or saved_curr_delta is None:
+                    raise ValueError(
+                        "旧版历史流水缺少原始变动增量，不支持自动回滚持仓，请使用「仅删」或手动核对持仓金额。"
+                    )
+                newer = conn.execute(
+                    "SELECT id FROM transactions WHERE fund_code = ? AND synced_holding = 1 AND id > ? LIMIT 1",
+                    (tx["fund_code"], tx_id),
+                ).fetchone()
+                if newer is not None:
+                    raise ValueError(
+                        "该笔交易之后已有更新的同步交易，为避免成本比例失真，请先撤销最新一笔交易，或改用「仅删」。"
+                    )
+                will_rollback = True
+
+            del_cur = conn.execute("DELETE FROM transactions WHERE id = ?", (tx_id,))
+            if del_cur.rowcount == 0:
+                return False, False
+
+            did_rollback = False
+            if will_rollback:
+                h_row = conn.execute(
+                    "SELECT * FROM holdings WHERE fund_code = ?", (tx["fund_code"],)
+                ).fetchone()
+                if h_row:
+                    h = dict(h_row)
+                    curr_val = float(h["current_amount"])
+                    cost_val = float(h["cost_amount"])
+                    new_cost = round(max(0.0, cost_val - float(tx["cost_delta"])), 2)
+                    new_curr = round(max(0.0, curr_val - float(tx["curr_delta"])), 2)
+                    conn.execute(
+                        """
+                        UPDATE holdings
+                        SET cost_amount = ?, current_amount = ?, version = version + 1, updated_at = CURRENT_TIMESTAMP
+                        WHERE fund_code = ?
+                        """,
+                        (new_cost, new_curr, tx["fund_code"]),
+                    )
+                    did_rollback = True
+            return True, did_rollback
+
     def delete_transaction(self, tx_id: int) -> bool:
+        deleted, _ = self.delete_transaction_atomic(tx_id, rollback_holding=False)
+        return deleted
+
+    def apply_plan_profile_atomic(
+        self,
+        plan_patch: dict[str, Any],
+        weights_builder: Any,
+        stop_profit_pct: float | None = None,
+    ) -> tuple[dict[str, Any], dict[str, float]]:
+        """Atomically update plan_config and targeted holding weight/stop-profit columns without touching cost/current_amount."""
+        with self.write_tx() as conn:
+            row = conn.execute("SELECT value FROM settings WHERE key = 'plan_config'").fetchone()
+            cfg = json.loads(row["value"]) if row else {}
+            cfg.update(plan_patch)
+            conn.execute(
+                """
+                INSERT INTO settings (key, value, updated_at)
+                VALUES ('plan_config', ?, CURRENT_TIMESTAMP)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP
+                """,
+                (json.dumps(cfg, ensure_ascii=False),),
+            )
+            holdings = [dict(r) for r in conn.execute("SELECT * FROM holdings").fetchall()]
+            new_weights: dict[str, float] = weights_builder(holdings)
+            for h in holdings:
+                code = h["fund_code"]
+                has_w = code in new_weights
+                if has_w and stop_profit_pct is not None:
+                    conn.execute(
+                        "UPDATE holdings SET target_weight = ?, stop_profit_pct = ?, version = version + 1, updated_at = CURRENT_TIMESTAMP WHERE fund_code = ?",
+                        (new_weights[code], stop_profit_pct, code),
+                    )
+                elif has_w:
+                    conn.execute(
+                        "UPDATE holdings SET target_weight = ?, version = version + 1, updated_at = CURRENT_TIMESTAMP WHERE fund_code = ?",
+                        (new_weights[code], code),
+                    )
+                elif stop_profit_pct is not None:
+                    conn.execute(
+                        "UPDATE holdings SET stop_profit_pct = ?, version = version + 1, updated_at = CURRENT_TIMESTAMP WHERE fund_code = ?",
+                        (stop_profit_pct, code),
+                    )
+            return cfg, new_weights
+
+    # ------------------------------------------------------------------
+    # Watchlist Sniper Targets (蹲坑观察池)
+    # ------------------------------------------------------------------
+    def list_watchlist_targets(self) -> list[dict[str, Any]]:
         with self.connect() as conn:
-            cur = conn.execute("DELETE FROM transactions WHERE id = ?", (tx_id,))
+            rows = conn.execute(
+                "SELECT * FROM watchlist_targets ORDER BY id DESC"
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def upsert_watchlist_target(
+        self,
+        data: dict[str, Any],
+        preserve_existing: bool = False,
+    ) -> tuple[dict[str, Any], bool]:
+        """Insert or update a sniper target; when preserve_existing=True, keep existing thresholds/notes intact."""
+        with self.write_tx() as conn:
+            if preserve_existing:
+                cur = conn.execute(
+                    """
+                    INSERT OR IGNORE INTO watchlist_targets (
+                        fund_code, fund_name, category, etf_code, etf_market, etf_name,
+                        target_temp_below, target_vol_ratio, notes
+                    )
+                    VALUES (
+                        :fund_code, :fund_name, :category, :etf_code, :etf_market, :etf_name,
+                        :target_temp_below, :target_vol_ratio, :notes
+                    )
+                    """,
+                    data,
+                )
+                created = cur.rowcount > 0
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO watchlist_targets (
+                        fund_code, fund_name, category, etf_code, etf_market, etf_name,
+                        target_temp_below, target_vol_ratio, notes
+                    )
+                    VALUES (
+                        :fund_code, :fund_name, :category, :etf_code, :etf_market, :etf_name,
+                        :target_temp_below, :target_vol_ratio, :notes
+                    )
+                    ON CONFLICT(fund_code) DO UPDATE SET
+                        fund_name = excluded.fund_name,
+                        category = excluded.category,
+                        etf_code = excluded.etf_code,
+                        etf_market = excluded.etf_market,
+                        etf_name = excluded.etf_name,
+                        target_temp_below = excluded.target_temp_below,
+                        target_vol_ratio = excluded.target_vol_ratio,
+                        notes = excluded.notes
+                    """,
+                    data,
+                )
+                created = True
+            row = conn.execute(
+                "SELECT * FROM watchlist_targets WHERE fund_code = ?", (data["fund_code"],)
+            ).fetchone()
+            return (dict(row) if row else data), created
+
+    def delete_watchlist_target(self, fund_code: str) -> bool:
+        with self.connect() as conn:
+            cur = conn.execute("DELETE FROM watchlist_targets WHERE fund_code = ?", (fund_code,))
             return cur.rowcount > 0
 
     def seed_demo_portfolio(self) -> list[dict[str, Any]]:

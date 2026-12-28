@@ -135,6 +135,62 @@ PORTFOLIO_TEMPLATES: dict[str, dict[str, Any]] = {
     },
 }
 
+# Full-market 18-sector & broad ETF radar pool (with paired Alipay 6-digit off-market feeder codes)
+MARKET_SECTOR_ETFS: list[dict[str, str]] = [
+    {"etf_code": "510300", "etf_market": "sh", "name": "沪深300ETF", "sector": "大盘宽基", "alipay_code": "110020", "alipay_name": "易方达沪深300ETF联接A"},
+    {"etf_code": "512050", "etf_market": "sh", "name": "中证A500ETF", "sector": "核心宽基", "alipay_code": "022430", "alipay_name": "华夏中证A500ETF联接A"},
+    {"etf_code": "159915", "etf_market": "sz", "name": "创业板ETF", "sector": "成长宽基", "alipay_code": "110026", "alipay_name": "易方达创业板ETF联接A"},
+    {"etf_code": "588000", "etf_market": "sh", "name": "科创50ETF", "sector": "硬科技宽基", "alipay_code": "011612", "alipay_name": "华夏科创50ETF联接A"},
+    {"etf_code": "512890", "etf_market": "sh", "name": "红利低波ETF", "sector": "高股息红利", "alipay_code": "007466", "alipay_name": "华泰柏瑞红利低波联接A"},
+    {"etf_code": "159516", "etf_market": "sz", "name": "半导体设备ETF", "sector": "半导体设备", "alipay_code": "021533", "alipay_name": "天弘半导体设备指数C"},
+    {"etf_code": "512480", "etf_market": "sh", "name": "半导体ETF", "sector": "半导体芯片", "alipay_code": "008281", "alipay_name": "国泰CES半导体芯片联接A"},
+    {"etf_code": "159819", "etf_market": "sz", "name": "人工智能ETF", "sector": "人工智能AI", "alipay_code": "012733", "alipay_name": "华夏中证人工智能联接A"},
+    {"etf_code": "562500", "etf_market": "sh", "name": "机器人ETF", "sector": "人形机器人", "alipay_code": "018344", "alipay_name": "华夏中证机器人ETF联接A"},
+    {"etf_code": "512880", "etf_market": "sh", "name": "证券ETF", "sector": "非银券商", "alipay_code": "008590", "alipay_name": "天弘中证全指证券联接A"},
+    {"etf_code": "512800", "etf_market": "sh", "name": "银行ETF", "sector": "国有银行", "alipay_code": "001594", "alipay_name": "天弘中证银行ETF联接A"},
+    {"etf_code": "512400", "etf_market": "sh", "name": "有色金属ETF", "sector": "有色资源", "alipay_code": "004432", "alipay_name": "南方中证申万有色联接A"},
+    {"etf_code": "512660", "etf_market": "sh", "name": "军工ETF", "sector": "国防军工", "alipay_code": "004698", "alipay_name": "广发中证军工ETF联接A"},
+    {"etf_code": "512010", "etf_market": "sh", "name": "医药ETF", "sector": "医药医疗", "alipay_code": "001550", "alipay_name": "天弘中证医药100A"},
+    {"etf_code": "512690", "etf_market": "sh", "name": "酒ETF", "sector": "食品白酒", "alipay_code": "012414", "alipay_name": "招商中证白酒指数A"},
+    {"etf_code": "513180", "etf_market": "sh", "name": "恒生科技ETF", "sector": "港股科技", "alipay_code": "013402", "alipay_name": "华夏恒生科技联接A"},
+    {"etf_code": "513100", "etf_market": "sh", "name": "纳指ETF", "sector": "美股科技", "alipay_code": "270042", "alipay_name": "广发纳斯达克100联接A"},
+    {"etf_code": "518880", "etf_market": "sh", "name": "黄金ETF", "sector": "黄金避险", "alipay_code": "000216", "alipay_name": "华安黄金易ETF联接A"},
+]
+
+# Personal risk profiles for beginner customization
+RISK_PROFILES: dict[str, dict[str, Any]] = {
+    "conservative": {
+        "label": "保守求稳",
+        "max_drawdown_tolerance": 10,
+        "desc": "以低波动收息和保本增值为主，最大回撤容忍 ≤10%",
+        "template_key": "all_weather",
+        "stop_profit_pct": 15.0,
+        "trailing_stop_pct": 5.0,
+        "max_sector_weight_pct": 10.0,
+        "valuation_boost_low": 1.2,
+    },
+    "balanced": {
+        "label": "稳健复利",
+        "max_drawdown_tolerance": 20,
+        "desc": "股债黄金全球均衡，穿越牛熊稳步复利，回撤容忍 ≤20%",
+        "template_key": "balanced_growth",
+        "stop_profit_pct": 25.0,
+        "trailing_stop_pct": 8.0,
+        "max_sector_weight_pct": 15.0,
+        "valuation_boost_low": 1.4,
+    },
+    "aggressive": {
+        "label": "进取高弹",
+        "max_drawdown_tolerance": 30,
+        "desc": "承受较大波动换取更高长期弹性，适合 3 年以上闲钱",
+        "template_key": "barbell_compound",
+        "stop_profit_pct": 35.0,
+        "trailing_stop_pct": 10.0,
+        "max_sector_weight_pct": 20.0,
+        "valuation_boost_low": 1.6,
+    },
+}
+
 # High-volatility categories that must enforce single-position caps for beginners
 HIGH_VOLATILITY_CATEGORIES = {"行业主题", "混合/待确认"}
 

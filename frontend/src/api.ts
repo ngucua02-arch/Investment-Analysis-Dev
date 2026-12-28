@@ -3,10 +3,13 @@ import type {
   AIPreset,
   CatalogItem,
   DashboardData,
+  HoldingDetail,
   MinuteSeries,
   NewsResponse,
   PlanConfig,
   RadarData,
+  SectorHotItem,
+  TransactionRecord,
   WatchlistData,
 } from './types'
 
@@ -29,6 +32,12 @@ export const api = {
   getWatchlist: (refresh = false) =>
     request<WatchlistData>(`/api/watchlist?refresh=${refresh ? 'true' : 'false'}`),
 
+  upsertWatchlistTarget: (payload: Record<string, unknown>) =>
+    request('/api/watchlist-targets', { method: 'POST', body: JSON.stringify(payload) }),
+
+  deleteWatchlistTarget: (fundCode: string) =>
+    request(`/api/watchlist-targets/${encodeURIComponent(fundCode)}`, { method: 'DELETE' }),
+
   getEtfMinute: (symbol: string) =>
     request<MinuteSeries>(`/api/etf/${encodeURIComponent(symbol)}/minute`),
 
@@ -40,6 +49,9 @@ export const api = {
       items: CatalogItem[]
       templates: Record<string, { name: string; desc: string; weights: Record<string, number> }>
     }>(`/api/catalog/search?q=${encodeURIComponent(q)}`),
+
+  getHoldingDetail: (fundCode: string) =>
+    request<HoldingDetail>(`/api/holdings/${encodeURIComponent(fundCode)}/detail`),
 
   upsertHolding: (payload: Record<string, unknown>) =>
     request('/api/holdings', { method: 'POST', body: JSON.stringify(payload) }),
@@ -53,14 +65,18 @@ export const api = {
   deleteHolding: (fundCode: string) =>
     request(`/api/holdings/${encodeURIComponent(fundCode)}`, { method: 'DELETE' }),
 
-  getPenetration: (fundCode: string) =>
-    request<{
-      fund_code: string
-      top_holdings: { stock_code: string; stock_name: string; weight_pct: number; quarter: string }[]
-    }>(`/api/holdings/${encodeURIComponent(fundCode)}/penetration`),
+  listTransactions: (fundCode?: string) =>
+    request<{ items: TransactionRecord[] }>(
+      fundCode ? `/api/transactions?fund_code=${encodeURIComponent(fundCode)}` : '/api/transactions',
+    ),
 
   addTransaction: (payload: Record<string, unknown>) =>
     request('/api/transactions', { method: 'POST', body: JSON.stringify(payload) }),
+
+  deleteTransaction: (txId: number, rollback = false) =>
+    request(`/api/transactions/${txId}?rollback=${rollback ? 'true' : 'false'}`, {
+      method: 'DELETE',
+    }),
 
   clearDemo: () => request('/api/demo/clear', { method: 'POST' }),
   loadDemo: () => request('/api/demo/load', { method: 'POST' }),
@@ -70,6 +86,9 @@ export const api = {
 
   applyTemplate: (templateKey: string) =>
     request(`/api/plan/apply-template/${encodeURIComponent(templateKey)}`, { method: 'POST' }),
+
+  applyRiskProfile: (profileKey: string) =>
+    request(`/api/plan/risk-profile/${encodeURIComponent(profileKey)}`, { method: 'POST' }),
 
   getNews: (sentiment = 'all', onlyPortfolio = false, refresh = false) =>
     request<NewsResponse>(
@@ -97,6 +116,15 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+
+  verifyOpinion: (opinionText: string) =>
+    request<{ mode: string; matched_sectors: SectorHotItem[]; content: string }>(
+      '/api/ai/verify-opinion',
+      {
+        method: 'POST',
+        body: JSON.stringify({ opinion_text: opinionText }),
+      },
+    ),
 
   interpretNews: (payload: { title: string; content: string }) =>
     request<{ mode: string; content: string }>('/api/ai/news-interpret', {

@@ -630,5 +630,66 @@ class MarketDataService:
             "bond_source": bond_source,
         }
 
+    # ------------------------------------------------------------------
+    # 9. Official Public Mutual Fund Daily NAV (Direct Tiantian/EastMoney F10)
+    # ------------------------------------------------------------------
+    def get_latest_official_nav(self, fund_code: str, force_refresh: bool = False) -> dict[str, Any] | None:
+        """Fetch latest official unit NAV (DWJZ + FSRQ) for a 6-digit CN mutual fund."""
+        code = fund_code.strip()
+        if not re.fullmatch(r"\d{6}", code):
+            return None
+        cache_key = f"fund_nav_v1:{code}"
+        if not force_refresh:
+            cached, _ = self.db.get_cache(cache_key, max_age_sec=4 * 3600)
+            if isinstance(cached, dict) and cached.get("nav_price", 0) > 0:
+                return cached
+
+        try:
+            resp = self._client.get(
+                f"https://api.fund.eastmoney.com/f10/lsjz?fundCode={code}&pageIndex=1&pageSize=2",
+                headers={**DOMESTIC_HEADERS, "Referer": "https://fundf10.eastmoney.com/"},
+                timeout=6.0,
+            )
+            if resp.status_code == 200:
+                data = resp.json()
+                rows = (data.get("Data") or {}).get("LSJZList") or []
+                for r in rows:
+                    nav_val = _safe_float(r.get("DWJZ"))
+                    nav_dt = str(r.get("FSRQ") or "")[:10]
+                    if nav_val > 0 and len(nav_dt) == 10:
+                        payload = {
+                            "fund_code": code,
+                            "nav_price": round(nav_val, 6),
+                            "nav_date": nav_dt,
+                            "daily_change_pct": _safe_float(r.get("JZZZL")),
+                        }
+                        self.db.set_cache(cache_key, payload)
+                        return payload
+        except Exception as exc:
+            logger.warning("Official NAV fetch failed for %s: %s", code, exc)
+
+        stale, _ = self.db.get_cache(cache_key, max_age_sec=None)
+        return stale if isinstance(stale, dict) and stale.get("nav_price", 0) > 0 else None
+
+    def batch_get_latest_official_navs(
+        self,
+        fund_codes: list[str],
+        force_refresh: bool = False,
+    ) -> dict[str, dict[str, Any]]:
+        unique = list(dict.fromkeys(c.strip() for c in fund_codes if re.fullmatch(r"\d{6}", c.strip())))
+        if not unique:
+            return {}
+        out: dict[str, dict[str, Any]] = {}
+        with ThreadPoolExecutor(max_workers=min(6, len(unique))) as pool:
+            futs = {pool.submit(self.get_latest_official_nav, c, force_refresh): c for c in unique}
+            for fut, c in futs.items():
+                try:
+                    res = fut.result(timeout=8)
+                    if res:
+                        out[c] = res
+                except Exception as exc:
+                    logger.warning("Batch official NAV failed for %s: %s", c, exc)
+        return out
+
 
 market_service = MarketDataService()

@@ -23,12 +23,14 @@ from .db import Database, db as default_db, get_frontend_dist_dir
 from .services.ai_copilot import PROVIDER_PRESETS, ai_service
 from .services.analytics import (
     apply_template_weights_to_holdings,
+    build_unified_today_plan,
     calculate_xirr,
     classify_news_items,
     compute_correlation_and_risk_parity,
     compute_erp_thermometer,
     compute_etf_metrics,
     compute_market_sector_hotboard,
+    compute_portfolio_diagnosis,
     compute_smart_money_radar,
     compute_stress_test,
     generate_dca_action_plan,
@@ -186,6 +188,38 @@ def _get_sector_board(market: MarketDataService, force_refresh: bool = False) ->
     return compute_market_sector_hotboard(quotes, histories)
 
 
+def _sync_non_demo_holdings_nav(
+    database: Database,
+    market: MarketDataService,
+    force_refresh: bool = False,
+) -> dict[str, Any]:
+    """Anchor shares or roll current_amount forward using official CN mutual fund daily NAV (non-demo only)."""
+    if not hasattr(market, "batch_get_latest_official_navs"):
+        return {"checked_count": 0, "fetched_count": 0, "failed_count": 0, "synced_count": 0, "details": []}
+    holdings = database.list_holdings()
+    targets = [
+        h["fund_code"]
+        for h in holdings
+        if int(h.get("is_demo", 0)) == 0 and float(h.get("current_amount") or 0.0) > 0
+    ]
+    if not targets:
+        return {"checked_count": 0, "fetched_count": 0, "failed_count": 0, "synced_count": 0, "details": []}
+    nav_map = market.batch_get_latest_official_navs(targets, force_refresh=force_refresh)
+    results: list[dict[str, Any]] = []
+    for code, info in nav_map.items():
+        res = database.sync_holding_nav_atomic(code, float(info["nav_price"]), str(info["nav_date"]))
+        if res:
+            results.append(res)
+    fetched = len(nav_map)
+    return {
+        "checked_count": len(targets),
+        "fetched_count": fetched,
+        "failed_count": max(0, len(targets) - fetched),
+        "synced_count": len(results),
+        "details": results,
+    }
+
+
 # ----------------------------------------------------------------------
 # Helper to assemble enriched holdings snapshot
 # ----------------------------------------------------------------------
@@ -193,8 +227,11 @@ def build_portfolio_snapshot(
     database: Database,
     market: MarketDataService,
     force_refresh_quotes: bool = False,
+    now: datetime | None = None,
 ) -> dict[str, Any]:
     _repair_legacy_unknown_holdings(database, market)
+    _sync_non_demo_holdings_nav(database, market, force_refresh=force_refresh_quotes)
+
     holdings = database.list_holdings()
     meta = database.get_setting("app_meta", {"seeded_demo": False})
     if not holdings and not meta.get("seeded_demo"):
@@ -217,9 +254,16 @@ def build_portfolio_snapshot(
     for tx in all_tx:
         tx_by_code.setdefault(tx["fund_code"], []).append(tx)
 
+    trading_window = get_alipay_trading_window(now)
+    ref_dt = now or datetime.now()
+    today_iso = ref_dt.date().isoformat()
+    is_pre_or_weekend = trading_window["phase"] in ("pre_market", "weekend")
+
     total_cost = 0.0
     total_amount = 0.0
     total_today_est = 0.0
+    total_prev_est = 0.0
+    any_today_live = False
     portfolio_cashflows: list[tuple[date, float]] = []
     enriched: list[dict[str, Any]] = []
     quote_sources: set[str] = set()
@@ -252,14 +296,24 @@ def build_portfolio_snapshot(
         profit = curr - cost
         profit_pct = (profit / cost * 100.0) if cost > 0 else 0.0
 
-        if m_status == "unmapped":
+        raw_est_pct = (q["change_pct"] if q else metrics["change_pct"]) if m_status != "unmapped" else 0.0
+        raw_feeder_pct = round(raw_est_pct * 0.95, 2)
+        quote_date = str(q.get("quote_time", ""))[:10] if q else ""
+        quote_is_today = bool(
+            q
+            and not is_pre_or_weekend
+            and (q.get("source") == "mock_live" or quote_date == today_iso or quote_date == "")
+        )
+
+        if m_status == "unmapped" or not quote_is_today:
             feeder_est_pct = 0.0
             today_est_profit = 0.0
         else:
-            est_pct = q["change_pct"] if q else metrics["change_pct"]
-            feeder_est_pct = round(est_pct * 0.95, 2)
+            any_today_live = True
+            feeder_est_pct = raw_feeder_pct
             today_est_profit = round(curr * feeder_est_pct / 100.0, 2)
 
+        total_prev_est += round(curr * raw_feeder_pct / 100.0, 2)
         total_cost += cost
         total_amount += curr
         total_today_est += today_est_profit
@@ -275,17 +329,11 @@ def build_portfolio_snapshot(
                 portfolio_cashflows.append((td, cf))
             except ValueError:
                 continue
-        if not fund_cfs and cost > 0 and h.get("first_buy_date"):
-            try:
-                fd = date.fromisoformat(h["first_buy_date"][:10])
-                fund_cfs.append((fd, -cost))
-                portfolio_cashflows.append((fd, -cost))
-            except ValueError:
-                pass
-        if curr > 0:
-            fund_cfs.append((date.today(), curr))
+        if fund_cfs and curr > 0:
+            fund_cfs.append((ref_dt.date(), curr))
 
-        fund_xirr = calculate_xirr(fund_cfs)
+        # Honest XIRR: only calculate when real transaction history exists (never fabricate from first_buy_date!)
+        fund_xirr = calculate_xirr(fund_cfs) if fund_txs else None
 
         enriched.append(
             {
@@ -293,11 +341,14 @@ def build_portfolio_snapshot(
                 "mapping_status": m_status,
                 "is_qdii": bool(h["is_qdii"]),
                 "is_demo": bool(h["is_demo"]),
-                "has_7d_fee_risk": has_recent_7d_buy(fund_txs),
+                "has_7d_fee_risk": has_recent_7d_buy(
+                    fund_txs, today=ref_dt.date(), first_buy_date=str(h.get("first_buy_date", ""))
+                ),
                 "profit": round(profit, 2),
                 "profit_pct": round(profit_pct, 2),
                 "today_est_pct": feeder_est_pct,
                 "today_est_profit": today_est_profit,
+                "prev_session_est_pct": raw_feeder_pct,
                 "xirr_pct": fund_xirr,
                 "live_quote": q,
                 "metrics": metrics,
@@ -310,9 +361,13 @@ def build_portfolio_snapshot(
             (item["current_amount"] / total_amount * 100.0) if total_amount > 0 else 0.0, 1
         )
 
-    if total_amount > 0:
-        portfolio_cashflows.append((date.today(), total_amount))
-    portfolio_xirr = calculate_xirr(portfolio_cashflows)
+    active_holdings = [it for it in enriched if it["current_amount"] > 0]
+    all_holdings_have_tx = bool(active_holdings) and all(it["tx_count"] > 0 for it in active_holdings)
+    if all_holdings_have_tx and portfolio_cashflows and total_amount > 0:
+        portfolio_cashflows.append((ref_dt.date(), total_amount))
+        portfolio_xirr = calculate_xirr(portfolio_cashflows)
+    else:
+        portfolio_xirr = None
 
     cat_map: dict[str, float] = {}
     for item in enriched:
@@ -345,38 +400,48 @@ def build_portfolio_snapshot(
         else 0.0
     )
 
-    num_cats = len(cat_map)
-    health_score = 55 + min(25, num_cats * 5)
-    if avg_temp is not None:
-        if 30 <= avg_temp <= 65:
-            health_score += 12
-        elif avg_temp < 30:
-            health_score += 15
-        else:
-            health_score -= 6
-    if any(it["category"] in ("固收债基", "黄金商品", "红利稳健") for it in enriched):
-        health_score += 8
-    if unmapped_count > 0:
-        health_score -= min(15, unmapped_count * 8)
-    health_score = max(20, min(98, health_score))
-
-    action_plan = generate_dca_action_plan(enriched, plan_config)
-    sell_plan = generate_sell_action_plan(enriched, plan_config)
     rp_key = plan_config.get("risk_profile", "balanced")
     tolerance = float(RISK_PROFILES.get(rp_key, RISK_PROFILES["balanced"])["max_drawdown_tolerance"])
     stress_test = compute_stress_test(enriched, risk_tolerance_pct=tolerance)
     correlation = compute_correlation_and_risk_parity(enriched, histories)
+    diagnosis = compute_portfolio_diagnosis(
+        enriched,
+        category_breakdown,
+        stress_test,
+        correlation,
+        plan_config,
+        unmapped_count=unmapped_count,
+        avg_temp=avg_temp,
+        weighted_dd=weighted_dd,
+    )
+    health_score = diagnosis["health_score"]
+
+    action_plan = generate_dca_action_plan(enriched, plan_config, diagnosis=diagnosis)
+    sell_plan = generate_sell_action_plan(enriched, plan_config)
+    today_plan = build_unified_today_plan(action_plan, sell_plan, diagnosis, trading_window)
 
     total_profit = round(total_amount - total_cost, 2)
     total_profit_pct = round((total_profit / total_cost * 100.0) if total_cost > 0 else 0.0, 2)
     today_est_pct = round((total_today_est / total_amount * 100.0) if total_amount > 0 else 0.0, 2)
+    prev_session_est_pct = round((total_prev_est / total_amount * 100.0) if total_amount > 0 else 0.0, 2)
+
+    if any_today_live:
+        today_est_status_text = "盘中实时估算（按关联场内ETF×0.95）"
+    elif trading_window["phase"] == "pre_market":
+        today_est_status_text = f"盘前未开盘（09:30 开盘估算 · 上日参考 {prev_session_est_pct:+.2f}%）"
+    elif trading_window["phase"] == "weekend":
+        today_est_status_text = f"周末休市（上个交易日参考 {prev_session_est_pct:+.2f}%）"
+    else:
+        today_est_status_text = f"今日休市/暂无新行情（上日参考 {prev_session_est_pct:+.2f}%）"
 
     is_live = "tencent_live" in quote_sources or "mock_live" in quote_sources
+    nav_dates = [str(it.get("nav_date") or "") for it in enriched if it.get("nav_date")]
     data_freshness = {
         "is_live": is_live,
         "source_label": "腾讯直连实时" if is_live else "本地离线缓存",
         "latest_quote_time": latest_quote_time or "暂无实时报价",
         "latest_history_date": latest_hist_date or "待同步",
+        "latest_nav_date": max(nav_dates) if nav_dates else "",
         "unmapped_count": unmapped_count,
     }
 
@@ -388,18 +453,24 @@ def build_portfolio_snapshot(
             "total_profit_pct": total_profit_pct,
             "today_est_profit": round(total_today_est, 2),
             "today_est_pct": today_est_pct,
+            "today_est_is_live": any_today_live,
+            "today_est_status_text": today_est_status_text,
+            "prev_session_est_pct": prev_session_est_pct,
             "xirr_pct": portfolio_xirr,
             "avg_temperature": avg_temp,
             "weighted_max_drawdown_pct": weighted_dd,
             "health_score": health_score,
+            "health_grade": diagnosis["health_grade"],
             "holding_count": len(enriched),
             "has_demo_data": any(it["is_demo"] for it in enriched),
-            "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "updated_at": ref_dt.strftime("%Y-%m-%d %H:%M:%S"),
         },
         "data_freshness": data_freshness,
-        "trading_window": get_alipay_trading_window(),
+        "trading_window": trading_window,
         "category_breakdown": category_breakdown,
         "holdings": enriched,
+        "diagnosis": diagnosis,
+        "today_plan": today_plan,
         "action_plan": action_plan,
         "sell_plan": sell_plan,
         "stress_test": stress_test,
@@ -413,7 +484,7 @@ def create_app(
     database: Database = default_db,
     market: MarketDataService = default_market,
 ) -> FastAPI:
-    app = FastAPI(title="复利罗盘 Compound Compass API", version="3.0.0")
+    app = FastAPI(title="复利罗盘 Compound Compass API", version="4.0.0")
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
@@ -682,6 +753,9 @@ def create_app(
         for k in ("fund_name", "category", "share_class", "cost_amount", "current_amount", "target_weight", "stop_profit_pct", "notes"):
             if k in updates:
                 existing[k] = updates[k]
+        if "current_amount" in updates:
+            nav_px = float(existing.get("nav_price") or 0.0)
+            existing["shares"] = round(float(existing["current_amount"]) / nav_px, 4) if nav_px > 0 else 0.0
         if "etf_code" in updates:
             ec = str(updates["etf_code"]).strip()
             existing["etf_code"] = ec
@@ -707,6 +781,10 @@ def create_app(
                 detail="该持仓在编辑期间已发生交易或更新，请刷新页面后重试，避免覆盖最新金额。",
             )
         return {"holding": saved}
+
+    @app.post("/api/holdings/sync-nav")
+    def sync_holdings_nav() -> dict[str, Any]:
+        return _sync_non_demo_holdings_nav(database, market, force_refresh=True)
 
     @app.delete("/api/holdings/{fund_code}")
     def delete_holding(fund_code: str) -> dict[str, Any]:

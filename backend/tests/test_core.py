@@ -149,6 +149,15 @@ class MockMarketService:
             "bond_source": "mock",
         }
 
+    def batch_get_latest_official_navs(
+        self,
+        fund_codes: list[str],
+        force_refresh: bool = False,
+    ) -> dict[str, dict[str, Any]]:
+        if hasattr(self, "nav_overrides"):
+            return {c: self.nav_overrides[c] for c in fund_codes if c in self.nav_overrides}
+        return {}
+
 
 def test_xirr_calculation() -> None:
     cfs = [(date(2025, 1, 1), -10000.0), (date(2026, 1, 1), 11200.0)]
@@ -571,3 +580,142 @@ def test_v3_intraday_projection_bond_track_sell_plan_and_v3_endpoints(tmp_path: 
     ver = client.post("/api/ai/verify-opinion", json={"opinion_text": "大V喊你满仓追高半导体和红利低波"}).json()
     assert len(ver["matched_sectors"]) >= 2
     assert client.post("/api/plan/risk-profile/conservative").status_code == 200
+
+
+def test_v4_auto_nav_sync_premarket_guard_and_strict_diagnosis(tmp_path: Path) -> None:
+    """V4 tests: official NAV anchor/roll + buy/sell/rollback shares sync + pre-market zeroing + honest XIRR + strict tech-heavy diagnosis."""
+    from backend.app.main import build_portfolio_snapshot
+
+    test_db = Database(tmp_path / "v4.db")
+    mock = MockMarketService()
+    app = create_app(database=test_db, market=mock)  # type: ignore[arg-type]
+    client = TestClient(app)
+
+    client.post("/api/demo/clear")
+    # 1. Auto official NAV anchor & next-day roll
+    mock.nav_overrides = {"110020": {"fund_code": "110020", "nav_price": 2.0, "nav_date": "2026-12-25", "daily_change_pct": 0.1}}
+    client.post("/api/holdings", json={"fund_code": "110020", "cost_amount": 10000, "current_amount": 10000, "target_weight": 50})
+    r_sync1 = client.post("/api/holdings/sync-nav")
+    assert r_sync1.status_code == 200 and r_sync1.json()["synced_count"] == 1
+    h1 = test_db.get_holding("110020")
+    assert h1 is not None and abs(h1["shares"] - 5000.0) < 0.01 and h1["nav_date"] == "2026-12-25"
+    assert abs(h1["current_amount"] - 10000.0) < 0.01  # Anchor day must NOT alter user amount
+
+    # Next trading day NAV rises 5% to 2.10 -> current_amount auto-rolls to 10500.0
+    mock.nav_overrides = {"110020": {"fund_code": "110020", "nav_price": 2.10, "nav_date": "2026-12-28", "daily_change_pct": 5.0}}
+    r_sync2 = client.post("/api/holdings/sync-nav")
+    assert r_sync2.status_code == 200
+    h2 = test_db.get_holding("110020")
+    assert h2 is not None and abs(h2["current_amount"] - 10500.0) < 0.01 and h2["nav_date"] == "2026-12-28"
+    assert abs(h2["cost_amount"] - 10000.0) < 0.01
+
+    # Buy +2100 -> shares increase by +1000 to 6000; rollback restores exact 5000 shares
+    r_buy = client.post(
+        "/api/transactions",
+        json={"fund_code": "110020", "tx_date": "2026-12-28", "tx_type": "buy", "amount": 2100, "sync_holding": True},
+    )
+    assert r_buy.status_code == 200
+    assert abs(r_buy.json()["holding"]["shares"] - 6000.0) < 0.05
+    buy_id = r_buy.json()["transaction"]["id"]
+    assert client.delete(f"/api/transactions/{buy_id}?rollback=true").status_code == 200
+    h3 = test_db.get_holding("110020")
+    assert h3 is not None and abs(h3["shares"] - 5000.0) < 0.05
+
+    # P0-1: Cross-NAV-day rollback MUST recompute current_amount from remaining shares * current NAV (NOT curr - amount!)
+    # 100 shares @ nav 2.0 -> buy 110 (+55 shares = 155 shares) -> next day nav 2.2 (curr = 341) -> rollback buy => 100 * 2.2 = 220!
+    client.post("/api/holdings", json={"fund_code": "007466", "cost_amount": 200, "current_amount": 200, "shares": 100, "target_weight": 20})
+    mock.nav_overrides = {"007466": {"fund_code": "007466", "nav_price": 2.0, "nav_date": "2026-12-25", "daily_change_pct": 0.0}}
+    client.post("/api/holdings/sync-nav")
+    r_cbuy = client.post(
+        "/api/transactions",
+        json={"fund_code": "007466", "tx_date": "2026-12-25", "tx_type": "buy", "amount": 110, "sync_holding": True},
+    )
+    assert r_cbuy.status_code == 200
+    cbuy_id = r_cbuy.json()["transaction"]["id"]
+    mock.nav_overrides = {"007466": {"fund_code": "007466", "nav_price": 2.2, "nav_date": "2026-12-28", "daily_change_pct": 10.0}}
+    client.post("/api/holdings/sync-nav")
+    assert client.delete(f"/api/transactions/{cbuy_id}?rollback=true").status_code == 200
+    h_cross = test_db.get_holding("007466")
+    assert h_cross is not None
+    assert abs(h_cross["shares"] - 100.0) < 0.01
+    assert abs(h_cross["current_amount"] - 220.0) < 0.01  # NOT 231!
+
+    # P0-2: Pre-anchor transaction rollback after NAV anchor MUST be rejected with 400 (prevents phantom shares!)
+    client.post("/api/holdings", json={"fund_code": "000216", "cost_amount": 200, "current_amount": 200, "target_weight": 20})
+    r_pre = client.post(
+        "/api/transactions",
+        json={"fund_code": "000216", "tx_date": "2026-12-24", "tx_type": "buy", "amount": 110, "sync_holding": True},
+    )
+    pre_id = r_pre.json()["transaction"]["id"]
+    mock.nav_overrides = {"000216": {"fund_code": "000216", "nav_price": 2.0, "nav_date": "2026-12-25", "daily_change_pct": 0.0}}
+    client.post("/api/holdings/sync-nav")
+    assert client.delete(f"/api/transactions/{pre_id}?rollback=true").status_code == 400
+
+    # P0-3 & P0-4: First NAV sync preserves explicitly entered shares (90 != 100); buy honors explicit shares/nav (50 shares @ 2.2)
+    client.post("/api/holdings", json={"fund_code": "019524", "cost_amount": 200, "current_amount": 200, "shares": 90, "target_weight": 10})
+    mock.nav_overrides = {"019524": {"fund_code": "019524", "nav_price": 2.0, "nav_date": "2026-12-25", "daily_change_pct": 0.0}}
+    client.post("/api/holdings/sync-nav")
+    h_exp = test_db.get_holding("019524")
+    assert h_exp is not None and abs(h_exp["shares"] - 90.0) < 0.01  # Preserved 90, NOT overwritten to 100!
+
+    r_tx_exp = client.post(
+        "/api/transactions",
+        json={"fund_code": "019524", "tx_date": "2026-12-25", "tx_type": "buy", "amount": 110, "nav": 2.2, "shares": 50, "sync_holding": True},
+    )
+    assert r_tx_exp.status_code == 200
+    assert abs(r_tx_exp.json()["holding"]["shares"] - 140.0) < 0.01  # 90 + 50, NOT 90 + 55!
+
+    # Round-2 P0-2: Same-day rollback restores exact original user amount (200, NOT 90*2.0=180!)
+    tx_exp_id = r_tx_exp.json()["transaction"]["id"]
+    assert client.delete(f"/api/transactions/{tx_exp_id}?rollback=true").status_code == 200
+    h_same_rb = test_db.get_holding("019524")
+    assert h_same_rb is not None
+    assert abs(h_same_rb["shares"] - 90.0) < 0.01
+    assert abs(h_same_rb["current_amount"] - 200.0) < 0.01
+
+    # Round-2 P0-1: Pre-anchor buy with explicit shares on unanchored holding (shares=0, curr=200)
+    # must NOT drop prior 200 yuan's shares when first NAV anchors at 2.0 and rolls to 2.2 (155*2.2 = 341)!
+    client.post("/api/holdings", json={"fund_code": "510300", "cost_amount": 200, "current_amount": 200, "target_weight": 10})
+    r_pre_exp = client.post(
+        "/api/transactions",
+        json={"fund_code": "510300", "tx_date": "2026-12-24", "tx_type": "buy", "amount": 110, "shares": 55, "sync_holding": True},
+    )
+    assert r_pre_exp.status_code == 200
+    mock.nav_overrides = {"510300": {"fund_code": "510300", "nav_price": 2.0, "nav_date": "2026-12-25", "daily_change_pct": 0.0}}
+    client.post("/api/holdings/sync-nav")
+    mock.nav_overrides = {"510300": {"fund_code": "510300", "nav_price": 2.2, "nav_date": "2026-12-28", "daily_change_pct": 10.0}}
+    client.post("/api/holdings/sync-nav")
+    h_pre_roll = test_db.get_holding("510300")
+    assert h_pre_roll is not None
+    assert abs(h_pre_roll["shares"] - 155.0) < 0.01
+    assert abs(h_pre_roll["current_amount"] - 341.0) < 0.01  # NOT 121!
+
+    # Clean up extra test holdings before section 2 & 3
+    for c in ("007466", "000216", "019524", "510300"):
+        client.delete(f"/api/holdings/{c}")
+
+    # 2. Pre-market at 08:26 AM MUST zero out today_est_profit & set today_est_is_live=False; zero tx => xirr_pct is None
+    snap_pre = build_portfolio_snapshot(test_db, mock, now=datetime(2026, 12, 29, 8, 26))  # type: ignore[arg-type]
+    assert snap_pre["summary"]["today_est_is_live"] is False
+    assert snap_pre["summary"]["today_est_profit"] == 0.0
+    assert snap_pre["summary"]["today_est_pct"] == 0.0
+    assert snap_pre["summary"]["xirr_pct"] is None
+
+    # 3. Heavy-tech 0%-defensive portfolio MUST get strict low health_score, red flags, defensive_gap_cash & unified today_plan
+    mock.nav_overrides = {}
+    client.delete("/api/holdings/110020")
+    client.post("/api/holdings", json={"fund_code": "021533", "cost_amount": 15000, "current_amount": 16200, "target_weight": 35, "first_buy_date": "2026-10-01"})
+    client.post("/api/holdings", json={"fund_code": "008281", "cost_amount": 12000, "current_amount": 13800, "target_weight": 35, "first_buy_date": "2026-12-26"})
+    client.post("/api/holdings", json={"fund_code": "110020", "cost_amount": 5000, "current_amount": 5200, "target_weight": 30, "first_buy_date": "2026-08-01"})
+
+    snap_tech = build_portfolio_snapshot(test_db, mock, now=datetime(2026, 12, 28, 14, 40))  # type: ignore[arg-type]
+    diag = snap_tech["diagnosis"]
+    assert diag["is_missing_defensive"] is True
+    assert diag["is_tech_heavy"] is True
+    assert diag["health_score"] < 55
+    assert len(diag["red_flags"]) >= 2
+    assert snap_tech["action_plan"]["defensive_gap_cash"] > 0
+    assert snap_tech["today_plan"]["defensive_fill_amount"] > 0
+    # 008281 bought 2026-12-26 (<7 days from 2026-12-28) MUST be flagged with 7d fee risk!
+    h_008281 = next(h for h in snap_tech["holdings"] if h["fund_code"] == "008281")
+    assert h_008281["has_7d_fee_risk"] is True

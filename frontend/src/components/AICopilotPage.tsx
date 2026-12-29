@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { Sparkles, ShieldAlert, KeyRound, CheckCircle2, XCircle, SearchCheck } from 'lucide-react'
 import { api, fmtPct } from '../api'
 import type { AIConfigView, AIPreset, DashboardData, SectorHotItem } from '../types'
+import { MarkdownBox } from './MarkdownBox'
 
 interface Props {
   data: DashboardData
@@ -188,14 +189,14 @@ export function AICopilotPage({ data }: Props) {
                 </div>
               )}
               <div
-                className="p-4 rounded-xl text-sm whitespace-pre-wrap leading-relaxed"
+                className="p-4 rounded-xl"
                 style={{
                   backgroundColor: 'var(--bg-elevated)',
                   border: '1px solid var(--border-hairline)',
                   color: 'var(--text-primary)',
                 }}
               >
-                {verifyResult.content}
+                <MarkdownBox content={verifyResult.content} />
               </div>
             </div>
           )}
@@ -225,14 +226,14 @@ export function AICopilotPage({ data }: Props) {
 
           {reviewOutput && (
             <div
-              className="mt-4 p-4 rounded-xl text-sm whitespace-pre-wrap leading-relaxed"
+              className="mt-4 p-4 rounded-xl"
               style={{
                 backgroundColor: 'var(--bg-elevated)',
                 border: '1px solid var(--border-hairline)',
                 color: 'var(--text-primary)',
               }}
             >
-              {reviewOutput.content}
+              <MarkdownBox content={reviewOutput.content} />
             </div>
           )}
         </section>
@@ -302,14 +303,14 @@ export function AICopilotPage({ data }: Props) {
 
           {challengeOutput && (
             <div
-              className="mt-4 p-4 rounded-xl text-sm whitespace-pre-wrap leading-relaxed"
+              className="mt-4 p-4 rounded-xl"
               style={{
                 backgroundColor: 'var(--bg-elevated)',
                 border: '1px solid var(--border-hairline)',
                 color: 'var(--text-primary)',
               }}
             >
-              {challengeOutput.content}
+              <MarkdownBox content={challengeOutput.content} />
             </div>
           )}
         </section>

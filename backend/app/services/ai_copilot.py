@@ -138,25 +138,36 @@ class AICopilotService:
         summary = dashboard_snapshot.get("summary", {})
         holdings = dashboard_snapshot.get("holdings", [])
         plan = dashboard_snapshot.get("action_plan", {})
+        sell_plan = dashboard_snapshot.get("sell_plan", {})
+        diagnosis = dashboard_snapshot.get("diagnosis", {})
+        stress = dashboard_snapshot.get("stress_test", {})
+        today_plan = dashboard_snapshot.get("today_plan", {})
 
         if not self._is_configured(config):
-            lines = [
-                f"### 免费规则版 · 组合复盘摘要（尚未配置大模型 API Key）",
-                f"- **资产体检**：总资产 ¥{summary.get('total_amount', 0):,.2f}，累计盈亏 {summary.get('total_profit_pct', 0):+.2f}%，今日估算变动 {summary.get('today_est_profit', 0):+,.2f} 元。",
-                f"- **主力与大盘雷达**：{smart_money.get('verdict', '暂无')}（宽基放量比 {smart_money.get('basket_volume_ratio', 1):.2f}x，大盘平均温度 {smart_money.get('avg_broad_temperature', 50)}°）。",
-                f"- **纪律定投建议**：{plan.get('summary', '')}",
-            ]
-            top_opp = sorted(
-                [h for h in holdings if h.get("metrics", {}).get("timing_score") is not None],
-                key=lambda h: h.get("metrics", {}).get("timing_score", 0),
-                reverse=True,
+            today_est_text = (
+                f"{summary.get('today_est_profit', 0):+,.2f} 元"
+                if summary.get("today_est_is_live", True)
+                else f"未开盘（{summary.get('today_est_status_text', '盘前/休市')}）"
             )
-            if top_opp:
-                best = top_opp[0]
-                lines.append(
-                    f"- **当前最具性价比标的**：`{best['fund_name']}`（3年水温 {best['metrics']['temperature']}°，时机分 {best['metrics']['timing_score']}），{best['metrics']['beginner_advice']}"
-                )
-            lines.append("\n> 提示：在下方填入 DeepSeek / Gemini / OpenAI / Ollama 接口信息后，即可升级为大模型深度自然语言研报。")
+            lines = [
+                "### 免费规则版 · 组合体检与行动复盘",
+                f"- **组合健康体检**：**{diagnosis.get('health_score', summary.get('health_score', 0))} / 100 分（{diagnosis.get('health_grade', '体检中')}）**，总资产 ¥{summary.get('total_amount', 0):,.2f}，累计盈亏 {summary.get('total_profit_pct', 0):+.2f}%，今日估算：{today_est_text}。",
+                f"- **风格与抗跌排查**：科技/高波动占比 **{diagnosis.get('tech_high_vol_weight_pct', 0)}%**，防守压舱资产占比 **{diagnosis.get('defensive_weight_pct', 0)}%**。{stress.get('verdict', '')}",
+            ]
+            flags = diagnosis.get("red_flags", [])
+            if flags:
+                lines.append("- **核心红牌提醒**：" + "；".join(f["title"] for f in flags[:3]) + "。")
+            sell_items = sell_plan.get("items", [])
+            if sell_items:
+                s_desc = "、".join(f"`{s['fund_name']}`({s['trigger']}，建议卖 {s['suggest_sell_pct']}%)" for s in sell_items)
+                lines.append(f"- **止盈与减仓信号**：{s_desc}。")
+            lines.append(f"- **主力与大盘雷达**：{smart_money.get('verdict', '暂无')}（宽基预计放量 {smart_money.get('basket_volume_ratio', 1):.2f}x，大盘平均水温 {smart_money.get('avg_broad_temperature', '--')}°）。")
+            steps = today_plan.get("steps", [])
+            if steps:
+                lines.append("- **下一步最简动作**：" + " → ".join(st["title"] for st in steps[:3]) + "。")
+            else:
+                lines.append(f"- **纪律定投建议**：{plan.get('summary', '')}")
+            lines.append("\n> 提示：在右侧填入 DeepSeek / Gemini / OpenAI / Ollama 接口信息后，可解锁大模型深度自然语言研报。")
             return {"mode": "rule_fallback", "content": "\n".join(lines)}
 
         holdings_brief = "\n".join(

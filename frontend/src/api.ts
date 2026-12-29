@@ -65,6 +65,17 @@ export const api = {
   deleteHolding: (fundCode: string) =>
     request(`/api/holdings/${encodeURIComponent(fundCode)}`, { method: 'DELETE' }),
 
+  syncHoldingsNav: () =>
+    request<{
+      synced_count: number
+      checked_count: number
+      fetched_count: number
+      failed_count: number
+      details: Record<string, unknown>[]
+    }>('/api/holdings/sync-nav', {
+      method: 'POST',
+    }),
+
   listTransactions: (fundCode?: string) =>
     request<{ items: TransactionRecord[] }>(
       fundCode ? `/api/transactions?fund_code=${encodeURIComponent(fundCode)}` : '/api/transactions',

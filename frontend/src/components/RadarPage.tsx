@@ -151,8 +151,8 @@ export function RadarPage({ theme, refreshTick, onNavigate }: Props) {
               <div className="flex flex-wrap items-center gap-2">
                 <Gauge size={18} style={{ color: 'var(--accent)' }} />
                 <h2 className="text-base font-semibold m-0">
-                  全市场大周期温度计：股债性价比（ERP）
-                  <HelpTip text="ERP = (1 / 沪深300市盈率) - 10年期国债收益率。数值越高（如 >5%），说明买股票长期比买国债划算得多，往往对应历史大底部区间。" />
+                  全市场大周期温度计：股票比国债划算度（ERP）
+                  <HelpTip text="股票比国债划算度（ERP）= (1 ÷ 沪深300市盈率) - 10年期国债收益率。数值越高（如 >5%），说明买股票长期比存国债多赚得多，通常处于历史大底区间。" />
                 </h2>
                 <span
                   className="px-2.5 py-0.5 rounded-md text-xs font-semibold"
@@ -170,7 +170,7 @@ export function RadarPage({ theme, refreshTick, onNavigate }: Props) {
               <div className="grid grid-cols-3 gap-3 shrink-0 num text-right">
                 <div className="surface-subtle px-3 py-2">
                   <div className="text-xs" style={{ color: 'var(--text-muted)' }}>
-                    股债性价比 ERP
+                    股票比国债多赚
                   </div>
                   <div className="text-lg font-semibold mt-0.5" style={{ color: erpColors.fg }}>
                     {erp.erp_pct}%

@@ -11,6 +11,7 @@ import {
   AlertTriangle,
   Eye,
   Undo2,
+  RefreshCw,
 } from 'lucide-react'
 import { api, fmtMoney, fmtPct, toneColor } from '../api'
 import type { CatalogItem, DashboardData, EnrichedHolding, HoldingDetail, PlanConfig, ThemeMode } from '../types'
@@ -32,11 +33,14 @@ export function PlanPortfolioPage({ data, theme, onReload }: Props) {
     Record<string, { name: string; desc: string; weights: Record<string, number> }>
   >({})
   const [selectedFund, setSelectedFund] = useState<CatalogItem | null>(null)
+  const [inputMode, setInputMode] = useState<'profit' | 'cost'>('profit')
   const [costAmount, setCostAmount] = useState('10000')
   const [currentAmount, setCurrentAmount] = useState('10500')
+  const [profitAmount, setProfitAmount] = useState('500')
   const [targetWeight, setTargetWeight] = useState('15')
-  const [stopProfit, setStopProfit] = useState('25')
+  const [stopProfit, setStopProfit] = useState(String(data.plan_config.stop_profit_pct || 25))
   const [savingHolding, setSavingHolding] = useState(false)
+  const [syncingNav, setSyncingNav] = useState(false)
   const [statusMsg, setStatusMsg] = useState('')
 
   // Single-holding Panoramic Detail Drawer (NEW V3)
@@ -71,6 +75,7 @@ export function PlanPortfolioPage({ data, theme, onReload }: Props) {
 
   useEffect(() => {
     setPlanForm(data.plan_config)
+    setStopProfit(String(data.plan_config.stop_profit_pct || 25))
   }, [data.plan_config])
 
   useEffect(() => {
@@ -146,6 +151,11 @@ export function PlanPortfolioPage({ data, theme, onReload }: Props) {
     }
     setSavingHolding(true)
     setStatusMsg('')
+    const currNum = Number(currentAmount) || 0
+    const derivedCost =
+      inputMode === 'profit'
+        ? Math.max(0, Number((currNum - (Number(profitAmount) || 0)).toFixed(2)))
+        : Number(costAmount) || 0
     try {
       await api.upsertHolding({
         fund_code: code,
@@ -158,12 +168,12 @@ export function PlanPortfolioPage({ data, theme, onReload }: Props) {
         index_code: selectedFund?.index_code,
         index_name: selectedFund?.index_name,
         is_qdii: selectedFund?.is_qdii,
-        cost_amount: Number(costAmount) || 0,
-        current_amount: Number(currentAmount) || 0,
+        cost_amount: derivedCost,
+        current_amount: currNum,
         target_weight: Number(targetWeight) || 15,
         stop_profit_pct: Number(stopProfit) || 25,
       })
-      setStatusMsg(`已保存持仓 ${code}，正在同步近 3 年行情与定投清单...`)
+      setStatusMsg(`已保存持仓 ${code}（投入成本 ¥${derivedCost.toLocaleString()}），并自动锚定最新官方净值...`)
       setSelectedFund(null)
       setSearchQuery('')
       onReload(true)
@@ -171,6 +181,33 @@ export function PlanPortfolioPage({ data, theme, onReload }: Props) {
       setStatusMsg(`保存失败：${String(err)}`)
     } finally {
       setSavingHolding(false)
+    }
+  }
+
+  const handleSyncOfficialNav = async () => {
+    setSyncingNav(true)
+    try {
+      const res = await api.syncHoldingsNav()
+      if (res.checked_count === 0) {
+        setStatusMsg('当前暂无真实持仓需要同步官方净值（示例组合不参与净值滚算）')
+      } else if (res.synced_count > 0) {
+        setStatusMsg(
+          `已同步 ${res.synced_count} 只持仓的最新官方净值并滚算市值` +
+            (res.failed_count > 0 ? `（另有 ${res.failed_count} 只拉取失败，稍后可重试）` : ''),
+        )
+      } else if (res.failed_count > 0 && res.fetched_count === 0) {
+        setStatusMsg(`官方净值拉取失败（${res.failed_count} 只未获取到净值），请检查网络后重试`)
+      } else {
+        setStatusMsg(
+          `全部 ${res.fetched_count} 只持仓的官方净值均已是最新，无需更新` +
+            (res.failed_count > 0 ? `（${res.failed_count} 只拉取失败）` : ''),
+        )
+      }
+      onReload(false)
+    } catch (err) {
+      setStatusMsg(`官方净值同步失败：${String(err)}`)
+    } finally {
+      setSyncingNav(false)
     }
   }
 
@@ -447,23 +484,42 @@ export function PlanPortfolioPage({ data, theme, onReload }: Props) {
             )}
           </div>
 
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="inline-flex rounded-lg p-0.5" style={{ backgroundColor: 'var(--bg-subtle)' }}>
+              <button
+                type="button"
+                onClick={() => setInputMode('profit')}
+                className="px-2.5 py-1 rounded-md border-0 cursor-pointer font-medium"
+                style={{
+                  backgroundColor: inputMode === 'profit' ? 'var(--bg-surface)' : 'transparent',
+                  color: inputMode === 'profit' ? 'var(--accent)' : 'var(--text-secondary)',
+                }}
+              >
+                按支付宝界面填「持有金额 + 持有收益」（推荐小白）
+              </button>
+              <button
+                type="button"
+                onClick={() => setInputMode('cost')}
+                className="px-2.5 py-1 rounded-md border-0 cursor-pointer font-medium"
+                style={{
+                  backgroundColor: inputMode === 'cost' ? 'var(--bg-surface)' : 'transparent',
+                  color: inputMode === 'cost' ? 'var(--accent)' : 'var(--text-secondary)',
+                }}
+              >
+                直接填投入成本
+              </button>
+            </div>
+            {inputMode === 'profit' && (
+              <span className="num" style={{ color: 'var(--text-muted)' }}>
+                自动反算投入成本：{fmtMoney(Math.max(0, (Number(currentAmount) || 0) - (Number(profitAmount) || 0)))}
+              </span>
+            )}
+          </div>
+
           <div className="grid grid-cols-2 lg:grid-cols-5 gap-3 items-end">
             <div>
               <label className="block text-xs mb-1" style={{ color: 'var(--text-muted)' }}>
-                累计投入成本 (元)
-              </label>
-              <input
-                type="number"
-                step="0.01"
-                value={costAmount}
-                onChange={(e) => setCostAmount(e.target.value)}
-                className="input-field w-full num"
-                required
-              />
-            </div>
-            <div>
-              <label className="block text-xs mb-1" style={{ color: 'var(--text-muted)' }}>
-                支付宝当前市值 (元)
+                支付宝持有金额 (元)
               </label>
               <input
                 type="number"
@@ -474,6 +530,35 @@ export function PlanPortfolioPage({ data, theme, onReload }: Props) {
                 required
               />
             </div>
+            {inputMode === 'profit' ? (
+              <div>
+                <label className="block text-xs mb-1" style={{ color: 'var(--text-muted)' }}>
+                  支付宝持有收益 (元，亏填负数)
+                </label>
+                <input
+                  type="number"
+                  step="0.01"
+                  value={profitAmount}
+                  onChange={(e) => setProfitAmount(e.target.value)}
+                  className="input-field w-full num"
+                  required
+                />
+              </div>
+            ) : (
+              <div>
+                <label className="block text-xs mb-1" style={{ color: 'var(--text-muted)' }}>
+                  累计投入成本 (元)
+                </label>
+                <input
+                  type="number"
+                  step="0.01"
+                  value={costAmount}
+                  onChange={(e) => setCostAmount(e.target.value)}
+                  className="input-field w-full num"
+                  required
+                />
+              </div>
+            )}
             <div>
               <label className="block text-xs mb-1" style={{ color: 'var(--text-muted)' }}>
                 目标仓位占比 (%)
@@ -513,10 +598,21 @@ export function PlanPortfolioPage({ data, theme, onReload }: Props) {
       {/* Section 2: Holdings Table + Panoramic Single-Holding Detail + Accounting */}
       <section className="surface-panel p-6">
         <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
-          <h2 className="text-base font-semibold m-0">当前支付宝持仓清单（{data.holdings.length} 只）</h2>
-          <span className="text-xs" style={{ color: 'var(--text-muted)' }}>
-            点「全景」看近3年走势+成本/止盈线+历史流水与重仓股；点「记一笔」精确记账或补录历史
-          </span>
+          <div>
+            <h2 className="text-base font-semibold m-0">当前支付宝持仓清单（{data.holdings.length} 只）</h2>
+            <p className="text-xs mt-1 mb-0" style={{ color: 'var(--text-muted)' }}>
+              真实持仓会自动按公募每日官方净值滚算最新市值，平时无需反复去支付宝抄数。
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={handleSyncOfficialNav}
+            disabled={syncingNav}
+            className="btn-secondary px-3 py-1.5 text-xs inline-flex items-center gap-1.5"
+          >
+            <RefreshCw size={12} className={syncingNav ? 'animate-spin' : ''} />
+            {syncingNav ? '同步官方净值中...' : '同步最新官方净值'}
+          </button>
         </div>
 
         <div className="overflow-x-auto">
@@ -525,11 +621,11 @@ export function PlanPortfolioPage({ data, theme, onReload }: Props) {
               <tr className="text-sm" style={{ color: 'var(--text-muted)', borderBottom: '1px solid var(--border-hairline)' }}>
                 <th className="py-2.5 pr-3 font-medium whitespace-nowrap">基金与底层映射</th>
                 <th className="py-2.5 px-3 font-medium text-right whitespace-nowrap">市值 / 成本</th>
-                <th className="py-2.5 px-3 font-medium text-right whitespace-nowrap">累计盈亏 / XIRR</th>
+                <th className="py-2.5 px-3 font-medium text-right whitespace-nowrap">累计盈亏 / 实际年化</th>
                 <th className="py-2.5 px-3 font-medium text-right whitespace-nowrap">占比 / 目标</th>
                 <th className="py-2.5 px-3 font-medium text-right whitespace-nowrap">
-                  风险平价
-                  <HelpTip text="按波动率倒数算出的稳健参考配比：波动小的稳健资产权重高，高波动行业基权重低。" />
+                  波动率建议占比
+                  <HelpTip text="按历史波动大小自动算出的稳健参考比例：波动小的压舱基金权重高，暴涨暴跌的行业基金权重低。" />
                 </th>
                 <th className="py-2.5 pl-3 font-medium text-right whitespace-nowrap">操作</th>
               </tr>
@@ -571,6 +667,7 @@ export function PlanPortfolioPage({ data, theme, onReload }: Props) {
                       <div className="font-medium">{fmtMoney(h.current_amount)}</div>
                       <div className="text-xs" style={{ color: 'var(--text-muted)' }}>
                         成本 {fmtMoney(h.cost_amount)}
+                        {h.nav_date ? ` · 净值 ${h.nav_date.slice(5)}` : ''}
                       </div>
                     </td>
                     <td className="py-3 px-3 text-right num whitespace-nowrap">
@@ -578,7 +675,7 @@ export function PlanPortfolioPage({ data, theme, onReload }: Props) {
                         {fmtMoney(h.profit, true)} ({fmtPct(h.profit_pct)})
                       </div>
                       <div className="text-xs" style={{ color: 'var(--text-muted)' }}>
-                        XIRR {h.xirr_pct !== null ? `${h.xirr_pct > 0 ? '+' : ''}${h.xirr_pct}%` : '--'}
+                        {h.xirr_pct !== null ? `年化 ${h.xirr_pct > 0 ? '+' : ''}${h.xirr_pct}%` : '待补流水'}
                       </div>
                     </td>
                     <td className="py-3 px-3 text-right num whitespace-nowrap">
@@ -692,6 +789,7 @@ export function PlanPortfolioPage({ data, theme, onReload }: Props) {
                     ) : (
                       <div className="space-y-1.5 max-h-48 overflow-y-auto">
                         {(() => {
+                          const isAnchored = Boolean(detailData.holding.nav_date && (detailData.holding.nav_price || 0) > 0)
                           const latestSyncedId = detailData.transactions.reduce<number | null>(
                             (maxId, t) =>
                               t.synced_holding !== 0 && t.cost_delta != null && t.curr_delta != null
@@ -700,10 +798,13 @@ export function PlanPortfolioPage({ data, theme, onReload }: Props) {
                             null,
                           )
                           return detailData.transactions.map((tx) => {
+                            const missingPreAnchorShares =
+                              isAnchored && tx.tx_type !== 'dividend' && (!tx.shares_delta || Math.abs(tx.shares_delta) < 1e-9)
                             const canRollback =
                               tx.synced_holding !== 0 &&
                               tx.cost_delta != null &&
                               tx.curr_delta != null &&
+                              !missingPreAnchorShares &&
                               tx.id === latestSyncedId
                             return (
                               <div

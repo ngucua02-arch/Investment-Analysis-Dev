@@ -102,6 +102,8 @@ class Database:
                     cost_amount REAL NOT NULL DEFAULT 0,
                     current_amount REAL NOT NULL DEFAULT 0,
                     shares REAL NOT NULL DEFAULT 0,
+                    nav_price REAL NOT NULL DEFAULT 0,
+                    nav_date TEXT NOT NULL DEFAULT '',
                     target_weight REAL NOT NULL DEFAULT 0,
                     stop_profit_pct REAL NOT NULL DEFAULT 25.0,
                     is_demo INTEGER NOT NULL DEFAULT 0,
@@ -124,6 +126,8 @@ class Database:
                     synced_holding INTEGER NOT NULL DEFAULT 1,
                     cost_delta REAL,
                     curr_delta REAL,
+                    shares_delta REAL,
+                    tx_nav_date TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
                 );
 
@@ -166,6 +170,14 @@ class Database:
                 conn.execute(
                     "ALTER TABLE holdings ADD COLUMN version INTEGER NOT NULL DEFAULT 1"
                 )
+            if "nav_price" not in cols:
+                conn.execute(
+                    "ALTER TABLE holdings ADD COLUMN nav_price REAL NOT NULL DEFAULT 0"
+                )
+            if "nav_date" not in cols:
+                conn.execute(
+                    "ALTER TABLE holdings ADD COLUMN nav_date TEXT NOT NULL DEFAULT ''"
+                )
             tx_cols = {
                 row["name"] for row in conn.execute("PRAGMA table_info(transactions)").fetchall()
             }
@@ -177,6 +189,10 @@ class Database:
                 conn.execute("ALTER TABLE transactions ADD COLUMN cost_delta REAL")
             if "curr_delta" not in tx_cols:
                 conn.execute("ALTER TABLE transactions ADD COLUMN curr_delta REAL")
+            if "shares_delta" not in tx_cols:
+                conn.execute("ALTER TABLE transactions ADD COLUMN shares_delta REAL")
+            if "tx_nav_date" not in tx_cols:
+                conn.execute("ALTER TABLE transactions ADD COLUMN tx_nav_date TEXT NOT NULL DEFAULT ''")
 
             defaults = {
                 "plan_config": json.dumps(
@@ -278,14 +294,28 @@ class Database:
             return dict(row) if row else None
 
     def upsert_holding(self, data: dict[str, Any]) -> dict[str, Any]:
-        payload = {"mapping_status": "confirmed", **data}
-        with self.connect() as conn:
+        payload = {"mapping_status": "confirmed", "nav_price": 0.0, "nav_date": "", **data}
+        with self.write_tx() as conn:
+            existing = conn.execute(
+                "SELECT nav_price, nav_date, current_amount, shares FROM holdings WHERE fund_code = ?",
+                (payload["fund_code"],),
+            ).fetchone()
+            if existing:
+                ex_nav = float(existing["nav_price"] or 0.0)
+                ex_date = str(existing["nav_date"] or "")
+                # If caller didn't supply explicit nav_price/shares, re-anchor shares to existing nav_price
+                if float(payload.get("nav_price") or 0.0) <= 0 and ex_nav > 0:
+                    payload["nav_price"] = ex_nav
+                    payload["nav_date"] = ex_date
+                    if float(payload.get("shares") or 0.0) <= 0 and float(payload["current_amount"]) > 0:
+                        payload["shares"] = round(float(payload["current_amount"]) / ex_nav, 4)
             conn.execute(
                 """
                 INSERT INTO holdings (
                     fund_code, fund_name, category, share_class,
                     etf_code, etf_market, etf_name, index_code, index_name,
                     is_qdii, mapping_status, version, cost_amount, current_amount, shares,
+                    nav_price, nav_date,
                     target_weight, stop_profit_pct, is_demo, first_buy_date, notes,
                     updated_at
                 )
@@ -293,6 +323,7 @@ class Database:
                     :fund_code, :fund_name, :category, :share_class,
                     :etf_code, :etf_market, :etf_name, :index_code, :index_name,
                     :is_qdii, :mapping_status, 1, :cost_amount, :current_amount, :shares,
+                    :nav_price, :nav_date,
                     :target_weight, :stop_profit_pct, :is_demo, :first_buy_date, :notes,
                     CURRENT_TIMESTAMP
                 )
@@ -311,6 +342,8 @@ class Database:
                     cost_amount = excluded.cost_amount,
                     current_amount = excluded.current_amount,
                     shares = excluded.shares,
+                    nav_price = excluded.nav_price,
+                    nav_date = excluded.nav_date,
                     target_weight = excluded.target_weight,
                     stop_profit_pct = excluded.stop_profit_pct,
                     is_demo = excluded.is_demo,
@@ -320,7 +353,10 @@ class Database:
                 """,
                 payload,
             )
-        return self.get_holding(payload["fund_code"]) or payload
+            row = conn.execute(
+                "SELECT * FROM holdings WHERE fund_code = ?", (payload["fund_code"],)
+            ).fetchone()
+            return dict(row) if row else payload
 
     def delete_holding(self, fund_code: str) -> bool:
         with self.connect() as conn:
@@ -467,16 +503,31 @@ class Database:
             amt = float(data["amount"])
             curr_val = float(h["current_amount"])
             cost_val = float(h["cost_amount"])
+            shares_val = float(h.get("shares") or 0.0)
+            nav_val = float(h.get("nav_price") or 0.0)
             tx_type = data["tx_type"]
             cost_delta = 0.0
             curr_delta = 0.0
+            shares_delta = 0.0
             new_cost = cost_val
             new_curr = curr_val
+            new_shares = shares_val
 
             if sync_holding:
+                tx_shares_in = float(data.get("shares") or 0.0)
+                tx_nav_in = float(data.get("nav") or 0.0)
                 if tx_type == "buy":
                     new_cost = round(cost_val + amt, 2)
                     new_curr = round(curr_val + amt, 2)
+                    # Only maintain holding shares if prior holding shares are already known (shares_val > 0)
+                    # or the holding was previously empty (curr_val <= 0); otherwise defer full anchoring to NAV sync.
+                    if shares_val > 0 or curr_val <= 0:
+                        if tx_shares_in > 0:
+                            new_shares = round(shares_val + tx_shares_in, 4)
+                        elif tx_nav_in > 0:
+                            new_shares = round(shares_val + amt / tx_nav_in, 4)
+                        elif nav_val > 0 and shares_val > 0:
+                            new_shares = round(shares_val + amt / nav_val, 4)
                 elif tx_type == "sell":
                     amt_cents = int(round(amt * 100))
                     curr_cents = int(round(curr_val * 100))
@@ -487,11 +538,19 @@ class Database:
                     if amt_cents == curr_cents:
                         new_cost = 0.0
                         new_curr = 0.0
+                        new_shares = 0.0
                     else:
                         # Proportional cost reduction so remaining return % stays mathematically accurate
                         sell_ratio = amt_cents / curr_cents
                         new_cost = round(max(0.0, cost_val * (1.0 - sell_ratio)), 2)
                         new_curr = round((curr_cents - amt_cents) / 100.0, 2)
+                        if shares_val > 0:
+                            if tx_shares_in > 0:
+                                new_shares = round(max(0.0, shares_val - tx_shares_in), 4)
+                            elif tx_nav_in > 0:
+                                new_shares = round(max(0.0, shares_val - amt / tx_nav_in), 4)
+                            else:
+                                new_shares = round(max(0.0, shares_val * (1.0 - sell_ratio)), 4)
                 else:
                     # Cash dividend leaves holding cost and market value unchanged
                     new_cost = cost_val
@@ -499,22 +558,25 @@ class Database:
 
                 cost_delta = round(new_cost - cost_val, 2)
                 curr_delta = round(new_curr - curr_val, 2)
+                shares_delta = round(new_shares - shares_val, 4)
 
             tx_payload = {
                 **data,
                 "synced_holding": 1 if sync_holding else 0,
                 "cost_delta": cost_delta,
                 "curr_delta": curr_delta,
+                "shares_delta": shares_delta,
+                "tx_nav_date": str(h.get("nav_date") or "") if sync_holding else "",
             }
             cur = conn.execute(
                 """
                 INSERT INTO transactions (
                     fund_code, tx_date, tx_type, amount, shares, nav, fee, notes,
-                    synced_holding, cost_delta, curr_delta
+                    synced_holding, cost_delta, curr_delta, shares_delta, tx_nav_date
                 )
                 VALUES (
                     :fund_code, :tx_date, :tx_type, :amount, :shares, :nav, :fee, :notes,
-                    :synced_holding, :cost_delta, :curr_delta
+                    :synced_holding, :cost_delta, :curr_delta, :shares_delta, :tx_nav_date
                 )
                 """,
                 tx_payload,
@@ -527,10 +589,10 @@ class Database:
                 conn.execute(
                     """
                     UPDATE holdings
-                    SET cost_amount = ?, current_amount = ?, is_demo = 0, version = version + 1, updated_at = CURRENT_TIMESTAMP
+                    SET cost_amount = ?, current_amount = ?, shares = ?, is_demo = 0, version = version + 1, updated_at = CURRENT_TIMESTAMP
                     WHERE fund_code = ?
                     """,
-                    (new_cost, new_curr, data["fund_code"]),
+                    (new_cost, new_curr, new_shares, data["fund_code"]),
                 )
                 if was_demo:
                     conn.execute(
@@ -551,6 +613,7 @@ class Database:
             tx = dict(row)
 
             will_rollback = False
+            h_for_rb: dict[str, Any] | None = None
             if rollback_holding and int(tx.get("synced_holding", 1)) == 1:
                 saved_cost_delta = tx.get("cost_delta")
                 saved_curr_delta = tx.get("curr_delta")
@@ -566,6 +629,21 @@ class Database:
                     raise ValueError(
                         "该笔交易之后已有更新的同步交易，为避免成本比例失真，请先撤销最新一笔交易，或改用「仅删」。"
                     )
+                h_row_pre = conn.execute(
+                    "SELECT * FROM holdings WHERE fund_code = ?", (tx["fund_code"],)
+                ).fetchone()
+                if h_row_pre:
+                    h_for_rb = dict(h_row_pre)
+                    is_anchored = float(h_for_rb.get("nav_price") or 0.0) > 0 and bool(h_for_rb.get("nav_date"))
+                    sh_delta_val = tx.get("shares_delta")
+                    if (
+                        is_anchored
+                        and tx["tx_type"] in ("buy", "sell")
+                        and (sh_delta_val is None or abs(float(sh_delta_val)) <= 1e-9)
+                    ):
+                        raise ValueError(
+                            "该笔交易发生于首次净值锚定之前，缺少有效份额增量记录，不支持自动回滚持仓，请使用「仅删」或手动核对市值。"
+                        )
                 will_rollback = True
 
             del_cur = conn.execute("DELETE FROM transactions WHERE id = ?", (tx_id,))
@@ -573,26 +651,96 @@ class Database:
                 return False, False
 
             did_rollback = False
-            if will_rollback:
-                h_row = conn.execute(
-                    "SELECT * FROM holdings WHERE fund_code = ?", (tx["fund_code"],)
-                ).fetchone()
-                if h_row:
-                    h = dict(h_row)
-                    curr_val = float(h["current_amount"])
-                    cost_val = float(h["cost_amount"])
-                    new_cost = round(max(0.0, cost_val - float(tx["cost_delta"])), 2)
+            if will_rollback and h_for_rb is not None:
+                h = h_for_rb
+                curr_val = float(h["current_amount"])
+                cost_val = float(h["cost_amount"])
+                shares_val = float(h.get("shares") or 0.0)
+                nav_val = float(h.get("nav_price") or 0.0)
+                is_anchored = nav_val > 0 and bool(h.get("nav_date"))
+
+                new_cost = round(max(0.0, cost_val - float(tx["cost_delta"])), 2)
+                sh_delta = tx.get("shares_delta")
+                new_shares = (
+                    round(max(0.0, shares_val - float(sh_delta)), 4)
+                    if sh_delta is not None
+                    else shares_val
+                )
+                curr_nav_date = str(h.get("nav_date") or "")
+                tx_nav_date = str(tx.get("tx_nav_date") or "")
+                crossed_nav_day = is_anchored and bool(tx_nav_date) and curr_nav_date > tx_nav_date
+                if crossed_nav_day and tx["tx_type"] in ("buy", "sell"):
+                    # Cross-NAV-day rollback: recompute market value from rolled-back shares at current NAV
+                    new_curr = round(new_shares * nav_val, 2)
+                else:
+                    # Same-day (or unanchored) rollback: restore exact user market value before this tx
                     new_curr = round(max(0.0, curr_val - float(tx["curr_delta"])), 2)
-                    conn.execute(
-                        """
-                        UPDATE holdings
-                        SET cost_amount = ?, current_amount = ?, version = version + 1, updated_at = CURRENT_TIMESTAMP
-                        WHERE fund_code = ?
-                        """,
-                        (new_cost, new_curr, tx["fund_code"]),
-                    )
-                    did_rollback = True
+
+                conn.execute(
+                    """
+                    UPDATE holdings
+                    SET cost_amount = ?, current_amount = ?, shares = ?, version = version + 1, updated_at = CURRENT_TIMESTAMP
+                    WHERE fund_code = ?
+                    """,
+                    (new_cost, new_curr, new_shares, tx["fund_code"]),
+                )
+                did_rollback = True
             return True, did_rollback
+
+    def sync_holding_nav_atomic(
+        self,
+        fund_code: str,
+        nav_price: float,
+        nav_date: str,
+    ) -> dict[str, Any] | None:
+        """Atomically anchor shares (preserving explicit shares if present) or roll current_amount forward on newer official NAV."""
+        if nav_price <= 0 or not nav_date:
+            return None
+        with self.write_tx() as conn:
+            row = conn.execute("SELECT * FROM holdings WHERE fund_code = ?", (fund_code,)).fetchone()
+            if not row:
+                return None
+            h = dict(row)
+            if int(h.get("is_demo", 0)) == 1:
+                return None
+            curr_val = float(h.get("current_amount") or 0.0)
+            if curr_val <= 0:
+                return None
+            prev_date = str(h.get("nav_date") or "")
+            shares_val = float(h.get("shares") or 0.0)
+
+            if not prev_date or shares_val <= 0:
+                # First anchor: preserve user's explicitly entered shares (>0); only back-calculate when shares missing!
+                anchored_shares = shares_val if shares_val > 0 else round(curr_val / nav_price, 4)
+                conn.execute(
+                    """
+                    UPDATE holdings
+                    SET shares = ?, nav_price = ?, nav_date = ?, updated_at = CURRENT_TIMESTAMP
+                    WHERE fund_code = ?
+                    """,
+                    (anchored_shares, round(nav_price, 6), nav_date, fund_code),
+                )
+                return {
+                    "action": "anchored",
+                    "fund_code": fund_code,
+                    "nav_date": nav_date,
+                    "nav_price": nav_price,
+                    "shares": anchored_shares,
+                    "current_amount": curr_val,
+                }
+
+            if nav_date > prev_date:
+                new_curr = round(shares_val * nav_price, 2)
+                conn.execute(
+                    """
+                    UPDATE holdings
+                    SET current_amount = ?, nav_price = ?, nav_date = ?, version = version + 1, updated_at = CURRENT_TIMESTAMP
+                    WHERE fund_code = ?
+                    """,
+                    (new_curr, round(nav_price, 6), nav_date, fund_code),
+                )
+                return {"action": "rolled", "fund_code": fund_code, "nav_date": nav_date, "nav_price": nav_price, "prev_amount": curr_val, "current_amount": new_curr}
+            return None
 
     def delete_transaction(self, tx_id: int) -> bool:
         deleted, _ = self.delete_transaction_atomic(tx_id, rollback_holding=False)

@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react'
 import type { EChartsOption } from 'echarts'
-import { ArrowRight, ShieldCheck, AlertTriangle, Trash2, Info, ShieldAlert } from 'lucide-react'
+import { ArrowRight, ShieldCheck, AlertTriangle, Trash2, Info, ShieldAlert, ListChecks } from 'lucide-react'
 import { api, fmtMoney, fmtPct, signalToneColors, toneColor } from '../api'
 import type { DashboardData, NavTab, ThemeMode } from '../types'
 import { EChartBox } from './EChartBox'
@@ -19,6 +19,8 @@ export function OverviewPage({ data, theme, onNavigate, onReload }: Props) {
     data_freshness,
     category_breakdown,
     holdings,
+    diagnosis,
+    today_plan,
     action_plan,
     sell_plan,
     stress_test,
@@ -222,8 +224,8 @@ export function OverviewPage({ data, theme, onNavigate, onReload }: Props) {
 
         <div className="surface-panel p-5">
           <div className="text-sm flex items-center" style={{ color: 'var(--text-muted)' }}>
-            <span>累计盈亏 / 年化 XIRR</span>
-            <HelpTip text="XIRR 是考虑了每笔买入具体时间后的真实年化收益率，比简单盈亏比更能反映长期复利速度。" />
+            <span>累计盈亏 / 实际年化</span>
+            <HelpTip text="实际年化（XIRR）考虑了你每笔买入的具体时间，补录历史流水后即可算出最真实的长期复利速度。" />
           </div>
           <div
             className="num text-2xl font-semibold mt-1.5 tracking-tight"
@@ -235,48 +237,72 @@ export function OverviewPage({ data, theme, onNavigate, onReload }: Props) {
             <span className="num" style={{ color: toneColor(summary.total_profit_pct) }}>
               累计 {fmtPct(summary.total_profit_pct)}
             </span>
-            <span className="num">
-              XIRR {summary.xirr_pct !== null ? `${summary.xirr_pct > 0 ? '+' : ''}${summary.xirr_pct}%` : '待补流水'}
+            <span className="num text-xs">
+              {summary.xirr_pct !== null
+                ? `年化 ${summary.xirr_pct > 0 ? '+' : ''}${summary.xirr_pct}%`
+                : '补流水后算年化'}
             </span>
           </div>
         </div>
 
         <div className="surface-panel p-5">
           <div className="text-sm flex items-center" style={{ color: 'var(--text-muted)' }}>
-            <span>今日盘中参考估算</span>
-            <HelpTip text="支付宝场外基金每晚公布官方净值。盘中通过关联场内 ETF 实时涨跌幅 × 0.95 仓位系数为你提前估算参考盈亏。" />
+            <span>今日参考估算</span>
+            <HelpTip text="支付宝每晚更新官方净值。盘中（09:30–15:00）通过关联场内 ETF 涨跌幅×0.95 提前估算；盘前或休市时自动归零，避免把昨天涨跌误当成今天。" />
           </div>
           <div
             className="num text-2xl font-semibold mt-1.5 tracking-tight"
-            style={{ color: toneColor(summary.today_est_profit) }}
+            style={{ color: summary.today_est_is_live ? toneColor(summary.today_est_profit) : 'var(--text-muted)' }}
           >
-            {fmtMoney(summary.today_est_profit, true)}
+            {summary.today_est_is_live ? fmtMoney(summary.today_est_profit, true) : '¥0.00'}
           </div>
-          <div className="text-sm mt-2 flex items-center justify-between" style={{ color: 'var(--text-secondary)' }}>
-            <span className="num" style={{ color: toneColor(summary.today_est_pct) }}>
-              估算 {fmtPct(summary.today_est_pct)}
-            </span>
+          <div className="text-xs mt-2 flex items-center justify-between gap-2" style={{ color: 'var(--text-secondary)' }}>
+            {summary.today_est_is_live ? (
+              <span className="num text-sm" style={{ color: toneColor(summary.today_est_pct) }}>
+                估算 {fmtPct(summary.today_est_pct)}
+              </span>
+            ) : (
+              <span className="truncate">{summary.today_est_status_text || '盘前未开盘'}</span>
+            )}
             <button
               type="button"
               onClick={() => onNavigate('watchlist')}
-              className="text-sm font-medium inline-flex items-center gap-1 cursor-pointer bg-transparent border-0 p-0"
+              className="text-xs font-medium inline-flex items-center gap-1 cursor-pointer bg-transparent border-0 p-0 shrink-0"
               style={{ color: 'var(--accent)' }}
             >
-              看分时盯盘 <ArrowRight size={13} />
+              盯盘 <ArrowRight size={12} />
             </button>
           </div>
         </div>
 
         <div className="surface-panel p-5">
           <div className="text-sm flex items-center" style={{ color: 'var(--text-muted)' }}>
-            <span>组合健康度与 3 年水温</span>
-            <HelpTip text="综合资产分散度、最大回撤和近 3 年价格水位。水温越低越便宜，越高越需注意高位回撤。" />
+            <span>组合体检分与 3 年水温</span>
+            <HelpTip text="严格排查科技集中度、防守压舱占比、重复持仓与大跌承受力。分数低于 60 分表示结构失衡、急需分散。" />
           </div>
-          <div className="flex items-baseline gap-2 mt-1.5">
-            <span className="num text-2xl font-semibold tracking-tight">{summary.health_score}</span>
-            <span className="text-sm" style={{ color: 'var(--text-muted)' }}>
-              / 100 分
+          <div className="flex items-baseline gap-2 mt-1.5 flex-wrap">
+            <span
+              className="num text-2xl font-semibold tracking-tight"
+              style={{
+                color: diagnosis ? signalToneColors(diagnosis.health_tone).fg : 'var(--text-primary)',
+              }}
+            >
+              {summary.health_score}
             </span>
+            <span className="text-xs" style={{ color: 'var(--text-muted)' }}>
+              / 100
+            </span>
+            {diagnosis && (
+              <span
+                className="text-xs px-2 py-0.5 rounded font-medium"
+                style={{
+                  color: signalToneColors(diagnosis.health_tone).fg,
+                  backgroundColor: signalToneColors(diagnosis.health_tone).bg,
+                }}
+              >
+                {diagnosis.health_grade}
+              </span>
+            )}
           </div>
           <div className="text-sm mt-2 flex items-center justify-between" style={{ color: 'var(--text-secondary)' }}>
             <span className="num">
@@ -286,6 +312,88 @@ export function OverviewPage({ data, theme, onNavigate, onReload }: Props) {
           </div>
         </div>
       </section>
+
+      {/* V4 Hero: Unified Today Action Plan + Red-Flag Diagnosis */}
+      {today_plan && (
+        <section
+          className="surface-panel p-6 space-y-4"
+          style={{
+            borderLeft: `4px solid ${
+              diagnosis && diagnosis.red_flags.some((f) => f.tone === 'risk') ? 'var(--up)' : 'var(--accent)'
+            }`,
+          }}
+        >
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <h2 className="text-base font-semibold m-0 flex items-center gap-2">
+                <ListChecks size={18} style={{ color: 'var(--accent)' }} />
+                {today_plan.headline}
+              </h2>
+              <p className="text-xs mt-1 mb-0" style={{ color: 'var(--text-secondary)' }}>
+                {today_plan.timing_hint}
+              </p>
+            </div>
+            {diagnosis && (
+              <div className="flex flex-wrap items-center gap-2 text-xs num">
+                <span className="surface-subtle px-2.5 py-1">
+                  科技/高波动占比 <strong>{diagnosis.tech_high_vol_weight_pct}%</strong>
+                </span>
+                <span className="surface-subtle px-2.5 py-1">
+                  防守压舱占比 <strong>{diagnosis.defensive_weight_pct}%</strong>
+                </span>
+              </div>
+            )}
+          </div>
+
+          {/* Red-Flag Structural Warnings right on Screen 1 */}
+          {diagnosis && diagnosis.red_flags.length > 0 && (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+              {diagnosis.red_flags.map((flag, idx) => {
+                const c = signalToneColors(flag.tone)
+                return (
+                  <div
+                    key={idx}
+                    className="p-3 rounded-lg text-xs space-y-1"
+                    style={{ backgroundColor: c.bg, border: `1px solid ${c.fg}33` }}
+                  >
+                    <div className="font-semibold flex items-center gap-1.5" style={{ color: c.fg }}>
+                      <AlertTriangle size={13} />
+                      <span>{flag.title}</span>
+                    </div>
+                    <div style={{ color: 'var(--text-primary)' }}>{flag.detail}</div>
+                  </div>
+                )
+              })}
+            </div>
+          )}
+
+          {/* Ordered 1-2-3 Plain-Chinese Steps */}
+          <div className="space-y-2.5">
+            {today_plan.steps.map((st, idx) => {
+              const c = signalToneColors(st.tone)
+              return (
+                <div
+                  key={`${st.kind}-${idx}`}
+                  className="surface-subtle p-3.5 flex flex-wrap sm:flex-nowrap items-start gap-3"
+                >
+                  <span
+                    className="px-2 py-0.5 rounded text-xs font-semibold shrink-0 mt-0.5"
+                    style={{ color: c.fg, backgroundColor: c.bg }}
+                  >
+                    {st.badge}
+                  </span>
+                  <div className="space-y-0.5 min-w-0">
+                    <div className="text-sm font-semibold">{st.title}</div>
+                    <div className="text-xs leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
+                      {st.detail}
+                    </div>
+                  </div>
+                </div>
+              )
+            })}
+          </div>
+        </section>
+      )}
 
       {/* Main Action Card 1: Buy / Rebalance Checklist */}
       <section className="surface-panel p-6">
@@ -427,7 +535,7 @@ export function OverviewPage({ data, theme, onNavigate, onReload }: Props) {
                 </div>
               </div>
               <div className="surface-subtle px-3 py-2">
-                <div style={{ color: 'var(--text-muted)' }}>半年线乖离率</div>
+                <div style={{ color: 'var(--text-muted)' }}>偏离半年均价</div>
                 <div className="font-medium mt-0.5">{fmtPct(selectedAuditHolding.metrics.ma120_bias_pct)}</div>
               </div>
             </div>

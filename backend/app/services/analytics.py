@@ -446,11 +446,171 @@ def compute_smart_money_radar(
 # ----------------------------------------------------------------------
 # 4. Guardrailed Beginner DCA & Rebalancing Action Plan (Exact Budget Cap)
 # ----------------------------------------------------------------------
+TECH_GROWTH_KEYWORDS = (
+    "科技", "芯片", "半导体", "纳斯达克", "纳指", "恒生科技", "人工智能", "机器人",
+    "算力", "AI", "通信", "游戏", "传媒", "软件", "创业板", "科创", "新能源", "光伏", "军工",
+)
+DEFENSIVE_CATEGORIES = {"固收债基", "黄金商品", "红利稳健"}
+DEFENSIVE_BALLAST_CANDIDATES = [
+    {"fund_code": "019524", "fund_name": "鹏扬中债30年期国债ETF联接A", "category": "固收债基", "role": "纯债压舱·股市暴跌时对冲"},
+    {"fund_code": "000216", "fund_name": "华安黄金易ETF联接A", "category": "黄金商品", "role": "避险抗通胀·与A股低相关"},
+    {"fund_code": "007466", "fund_name": "华泰柏瑞红利低波ETF联接A", "category": "红利稳健", "role": "高股息稳健·熊市抗跌收息"},
+]
+
+
+def _is_tech_or_high_vol(h: dict[str, Any]) -> bool:
+    if h.get("category") in HIGH_VOLATILITY_CATEGORIES:
+        return True
+    text = f"{h.get('fund_name', '')} {h.get('index_name', '')} {h.get('etf_name', '')}"
+    return any(kw in text for kw in TECH_GROWTH_KEYWORDS)
+
+
+def compute_portfolio_diagnosis(
+    enriched_holdings: list[dict[str, Any]],
+    category_breakdown: list[dict[str, Any]],
+    stress_test: dict[str, Any],
+    correlation: dict[str, Any],
+    plan_config: dict[str, Any],
+    unmapped_count: int = 0,
+    avg_temp: float | None = None,
+    weighted_dd: float = 0.0,
+) -> dict[str, Any]:
+    """Strict, honest portfolio health diagnosis that catches tech concentration, missing ballast, and overlap traps."""
+    total_amt = sum(max(0.0, float(h.get("current_amount", 0.0))) for h in enriched_holdings)
+    if total_amt <= 0:
+        return {
+            "health_score": 50,
+            "health_grade": "待录入持仓",
+            "health_tone": "neutral",
+            "tech_high_vol_weight_pct": 0.0,
+            "defensive_weight_pct": 0.0,
+            "is_missing_defensive": True,
+            "is_tech_heavy": False,
+            "red_flags": [],
+            "missing_ballast_options": DEFENSIVE_BALLAST_CANDIDATES,
+        }
+
+    tech_amt = sum(float(h.get("current_amount", 0.0)) for h in enriched_holdings if _is_tech_or_high_vol(h))
+    def_amt = sum(float(h.get("current_amount", 0.0)) for h in enriched_holdings if h.get("category") in DEFENSIVE_CATEGORIES)
+    tech_pct = round(tech_amt / total_amt * 100.0, 1)
+    def_pct = round(def_amt / total_amt * 100.0, 1)
+
+    max_sector_w = float(plan_config.get("max_sector_weight_pct", 15.0))
+    over_sector_funds = [
+        h for h in enriched_holdings
+        if h.get("category") in HIGH_VOLATILITY_CATEGORIES and float(h.get("weight_pct", 0.0)) > max_sector_w
+    ]
+    overlap_warnings = list(correlation.get("high_overlap_warnings", []))
+
+    score = 100
+    red_flags: list[dict[str, str]] = []
+
+    if def_pct < 5.0:
+        score -= 22
+        red_flags.append({
+            "title": f"严重缺少防守压舱资产（债基/黄金/红利合计仅 {def_pct:.1f}%）",
+            "detail": "你的组合几乎没有抗跌缓冲垫，遇到科技或大盘大跌时只能硬扛。建议至少配置 20%～30% 债基、黄金或红利低波。",
+            "tone": "risk",
+        })
+    elif def_pct < 15.0:
+        score -= 12
+        red_flags.append({
+            "title": f"防守压舱比例偏薄（合计 {def_pct:.1f}%）",
+            "detail": "稳健资产比例偏低，建议逐步把国债、黄金或红利低波补到 20% 以上。",
+            "tone": "caution",
+        })
+
+    if tech_pct >= 70.0:
+        score -= 20
+        red_flags.append({
+            "title": f"科技与高波动赛道过度集中（合计 {tech_pct:.1f}%）",
+            "detail": "虽然买了多只不同基金，但底层都偏向科技/成长风格，行情转弱时容易「一起大跌」。",
+            "tone": "risk",
+        })
+    elif tech_pct >= 50.0:
+        score -= 12
+        red_flags.append({
+            "title": f"高波动科技成长占比偏高（合计 {tech_pct:.1f}%）",
+            "detail": "进攻性很强但波动剧烈，建议新资金优先分散到宽基或稳健压舱资产。",
+            "tone": "caution",
+        })
+
+    if over_sector_funds:
+        score -= min(14, len(over_sector_funds) * 6)
+        names = "、".join(f"{h['fund_name']}({h['weight_pct']}%)" for h in over_sector_funds[:3])
+        red_flags.append({
+            "title": f"{len(over_sector_funds)} 只单一行业基金超出 {max_sector_w:.0f}% 安全上限",
+            "detail": f"超配标的：{names}。单赛道占比太高容易被单一行业周期套牢。",
+            "tone": "caution",
+        })
+
+    if overlap_warnings:
+        score -= min(16, len(overlap_warnings) * 8)
+        red_flags.append({
+            "title": f"发现 {len(overlap_warnings)} 组高度重复持仓（同涨同跌）",
+            "detail": overlap_warnings[0],
+            "tone": "caution",
+        })
+
+    if not stress_test.get("fits_tolerance", True):
+        score -= 12
+        red_flags.append({
+            "title": "极端大跌压力测试不达标",
+            "detail": stress_test.get("verdict", "预计最大回撤超出你的承受线。"),
+            "tone": "risk",
+        })
+
+    if abs(weighted_dd) >= 30.0:
+        score -= 8
+
+    if unmapped_count > 0:
+        score -= min(15, unmapped_count * 10)
+        red_flags.append({
+            "title": f"有 {unmapped_count} 只基金尚未确认关联场内 ETF",
+            "detail": "为防止算错温度和估算涨跌，已暂停这几只基金的自动买卖建议。",
+            "tone": "caution",
+        })
+
+    if avg_temp is not None and avg_temp >= 75.0:
+        score -= 8
+        red_flags.append({
+            "title": f"组合整体水温偏热（{avg_temp}°）",
+            "detail": "持仓整体位于近 3 年较高位置，近期切忌大额追高，重点看止盈清单。",
+            "tone": "caution",
+        })
+
+    score = max(15, min(98, int(round(score))))
+    if score >= 80:
+        grade, tone = "稳健优秀", "opportunity"
+    elif score >= 65:
+        grade, tone = "基本可控", "good"
+    elif score >= 45:
+        grade, tone = "风险偏高·建议分散", "caution"
+    else:
+        grade, tone = "高危失衡·急需调仓", "risk"
+
+    owned_codes = {h["fund_code"] for h in enriched_holdings}
+    missing_options = [c for c in DEFENSIVE_BALLAST_CANDIDATES if c["fund_code"] not in owned_codes]
+
+    return {
+        "health_score": score,
+        "health_grade": grade,
+        "health_tone": tone,
+        "tech_high_vol_weight_pct": tech_pct,
+        "defensive_weight_pct": def_pct,
+        "is_missing_defensive": def_pct < 15.0,
+        "is_tech_heavy": tech_pct >= 50.0,
+        "red_flags": red_flags,
+        "missing_ballast_options": missing_options,
+    }
+
+
 def generate_dca_action_plan(
     enriched_holdings: list[dict[str, Any]],
     plan_config: dict[str, Any],
+    diagnosis: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Generate exact RMB allocation guaranteed NEVER to exceed budget, with unmapped safety & sector cap guardrails."""
+    """Generate exact RMB allocation guaranteed NEVER to exceed budget, with unmapped safety, sector cap, and defensive-gap guardrails."""
     budget = float(plan_config.get("dca_budget", 3000.0))
     boost_low = float(plan_config.get("valuation_boost_low", 1.4))
     cut_high = float(plan_config.get("valuation_cut_high", 0.4))
@@ -463,6 +623,7 @@ def generate_dca_action_plan(
             "budget": budget,
             "total_allocated": 0.0,
             "reserve_cash": budget,
+            "defensive_gap_cash": 0.0,
             "items": [],
             "summary": "尚未添加持仓，请先录入你的支付宝场外 ETF。",
         }
@@ -621,6 +782,13 @@ def generate_dca_action_plan(
     score_sum = sum(r["score"] for r in raw_rows)
     avg_temp_all = float(np.mean(ready_temps)) if ready_temps else 50.0
     investable_ratio = 0.4 if avg_temp_all >= 78 else (0.7 if avg_temp_all >= 70 else 1.0)
+    # V4 defensive-gap guardrail: if portfolio is heavy in tech/high-vol and lacks defensive ballast,
+    # reserve 60% of new budget to buy defensive ballast instead of pouring everything into existing tech funds!
+    defensive_gap_triggered = bool(
+        diagnosis and diagnosis.get("is_missing_defensive") and diagnosis.get("is_tech_heavy")
+    )
+    if defensive_gap_triggered:
+        investable_ratio = min(investable_ratio, 0.4)
     # Cap allocatable budget in clean ¥10 units so total NEVER exceeds budget
     max_units = int(math.floor((budget * investable_ratio) / 10.0))
 
@@ -717,14 +885,22 @@ def generate_dca_action_plan(
         )
 
     reserve_cash = round(max(0.0, budget - allocated_total), 2)
-    summary = (
-        f"本期预算 ¥{budget:,.0f}：建议在支付宝执行买入 ¥{allocated_total:,.0f}"
-        + (f"，保留 ¥{reserve_cash:,.0f} 现金等待低位机会。" if reserve_cash >= 10 else "，全部按低位优先与风控护栏分配完毕。")
-    )
+    defensive_gap_cash = reserve_cash if defensive_gap_triggered else 0.0
+    if defensive_gap_triggered and defensive_gap_cash >= 10:
+        summary = (
+            f"本期预算 ¥{budget:,.0f}：因科技占比偏高且缺少防守资产，现有持仓仅分配 ¥{allocated_total:,.0f}，"
+            f"专门留出 ¥{defensive_gap_cash:,.0f} 建议补配国债/黄金/红利低波压舱。"
+        )
+    else:
+        summary = (
+            f"本期预算 ¥{budget:,.0f}：建议在支付宝执行买入 ¥{allocated_total:,.0f}"
+            + (f"，保留 ¥{reserve_cash:,.0f} 现金等待低位机会。" if reserve_cash >= 10 else "，全部按低位优先与风控护栏分配完毕。")
+        )
     return {
         "budget": budget,
         "total_allocated": round(allocated_total, 2),
         "reserve_cash": reserve_cash,
+        "defensive_gap_cash": defensive_gap_cash,
         "items": sorted(items, key=lambda x: x["suggested_amount"], reverse=True),
         "summary": summary,
     }
@@ -773,10 +949,14 @@ def generate_sell_action_plan(
             sell_pct = 20
             trigger = "触发移动回撤止盈"
             advice = f"已有可观浮盈（{profit_pct:+.1f}%）且较年内高点回撤 {abs(dd_1y):.1f}%（超 {trailing_dd:.0f}% 阈值），建议减仓 20% 保护利润。"
-        elif is_high_vol and weight_pct > max_sector_w + 5.0 and profit_pct > 5.0:
+        elif is_high_vol and weight_pct > max_sector_w + 2.0 and profit_pct > 3.0:
             sell_pct = 25
             trigger = "单行业超配减仓"
-            advice = f"高波动行业占比 {weight_pct:.1f}% 超出护栏（{max_sector_w:.0f}%），趁盈利减仓 25% 回归均衡。"
+            advice = (
+                f"高波动行业占比 {weight_pct:.1f}% 已超护栏（{max_sector_w:.0f}%），但因近 7 天有买入，建议先等持有满 7 天后再分批减仓 25%，避开 1.5% 惩罚性赎回费。"
+                if fee_risk
+                else f"高波动行业占比 {weight_pct:.1f}% 超出护栏（{max_sector_w:.0f}%），趁盈利减仓 25% 回归均衡。"
+            )
 
         if sell_pct > 0:
             est_amt = round(curr_amt * (sell_pct / 100.0) / 10.0) * 10.0
@@ -834,9 +1014,12 @@ def compute_stress_test(
     fits = abs(s25_pct) <= risk_tolerance_pct
 
     verdict = (
-        f"组合整体弹性系数 {weighted_beta:.2f}：即使大盘极端暴跌 25%，预计组合回撤约 {s25_pct}%（{s25_amt:+,.0f} 元），处于你的风险承受线（-{risk_tolerance_pct:.0f}%）内，抗跌性良好。"
-        if fits
-        else f"组合整体弹性系数 {weighted_beta:.2f}：极端暴跌 25% 时预计回撤 {s25_pct}%（{s25_amt:+,.0f} 元），略超出你设定的 -{risk_tolerance_pct:.0f}% 容忍线，建议提高红利/黄金/债基压舱比例。"
+        f"你的组合波动约是大盘的 {weighted_beta:.2f} 倍（比大盘{'大' if weighted_beta >= 1 else '小'} {abs(weighted_beta - 1) * 100:.0f}%）："
+        + (
+            f"即使大盘暴跌 25%，预计约亏 {s25_pct}%（{s25_amt:+,.0f} 元），仍在你的承受线（-{risk_tolerance_pct:.0f}%）内，抗跌性过关。"
+            if fits
+            else f"如果大盘暴跌 25%，预计约亏 {s25_pct}%（{s25_amt:+,.0f} 元），已超出你的 -{risk_tolerance_pct:.0f}% 承受线，需要补配红利/黄金/国债来降波动。"
+        )
     )
     return {
         "weighted_beta": round(weighted_beta, 2),
@@ -847,6 +1030,119 @@ def compute_stress_test(
             {"label": "中度回调（大盘 -15%）", "est_pct": s15_pct, "est_amount": s15_amt},
             {"label": "极端熊市（大盘 -25%）", "est_pct": s25_pct, "est_amount": s25_amt},
         ],
+    }
+
+
+def build_unified_today_plan(
+    action_plan: dict[str, Any],
+    sell_plan: dict[str, Any],
+    diagnosis: dict[str, Any],
+    trading_window: dict[str, Any],
+) -> dict[str, Any]:
+    """Combine sells, sold-proceeds routing, defensive ballast gap, and regular buys into ONE beginner checklist."""
+    sell_items = sell_plan.get("items", [])
+    buy_items = [it for it in action_plan.get("items", []) if float(it.get("suggested_amount", 0.0)) > 0]
+    defensive_gap_cash = float(action_plan.get("defensive_gap_cash", 0.0))
+    reserve_cash = float(action_plan.get("reserve_cash", 0.0))
+
+    ready_sells = [s for s in sell_items if not s.get("has_7d_fee_risk")]
+    wait_7d_sells = [s for s in sell_items if s.get("has_7d_fee_risk")]
+    sell_proceeds_total = round(sum(float(s.get("suggest_sell_amount", 0.0)) for s in ready_sells), 2)
+
+    steps: list[dict[str, Any]] = []
+    if ready_sells:
+        sell_desc = "、".join(
+            f"{s['fund_name']}（{s['fund_code']}）约 ¥{s['suggest_sell_amount']:,.0f}" for s in ready_sells
+        )
+        steps.append({
+            "kind": "sell",
+            "badge": "第 1 步 · 先落袋减仓",
+            "title": f"分批卖出 {len(ready_sells)} 只达标/超配基金，预计回笼 ¥{sell_proceeds_total:,.0f}",
+            "detail": f"建议在 14:30–14:55 打开支付宝赎回：{sell_desc}。",
+            "tone": "risk",
+        })
+    if wait_7d_sells:
+        wait_desc = "、".join(f"{s['fund_name']}（{s['fund_code']}）" for s in wait_7d_sells)
+        steps.append({
+            "kind": "wait_7d",
+            "badge": "费率避坑",
+            "title": f"{len(wait_7d_sells)} 只超配基金未满 7 天，今天先不卖",
+            "detail": f"{wait_desc} 存在近 7 天新买份额，现在卖会被收 1.5% 惩罚性手续费，等满 7 天后再分批减仓。",
+            "tone": "caution",
+        })
+
+    if sell_proceeds_total > 0:
+        if diagnosis.get("is_missing_defensive"):
+            to_def = round(sell_proceeds_total * 0.6 / 10.0) * 10.0
+            to_cash = round(sell_proceeds_total - to_def, 2)
+            opts = " / ".join(
+                f"{o['fund_name']}({o['fund_code']})" for o in diagnosis.get("missing_ballast_options", [])[:2]
+            )
+            steps.append({
+                "kind": "proceeds",
+                "badge": "回笼资金去向",
+                "title": f"卖出的 ¥{sell_proceeds_total:,.0f} 别闲着，也别追高",
+                "detail": f"你的组合缺少防守资产：建议资金到账后将 60%（约 ¥{to_def:,.0f}）分批转入压舱基金（如 {opts or '国债/黄金/红利'}），剩余 ¥{to_cash:,.0f} 放余额宝作低位弹药库。",
+                "tone": "opportunity",
+            })
+        else:
+            steps.append({
+                "kind": "proceeds",
+                "badge": "回笼资金去向",
+                "title": f"卖出的 ¥{sell_proceeds_total:,.0f} 存入余额宝作低位弹药库",
+                "detail": "切勿当天追涨买回；等后续持仓或观察池出现 3 年水温 <35° 的低位机会时，分 3 个月慢慢买回。",
+                "tone": "good",
+            })
+
+    if defensive_gap_cash >= 10:
+        opts = "、".join(
+            f"{o['fund_name']}({o['fund_code']})" for o in diagnosis.get("missing_ballast_options", [])[:3]
+        )
+        steps.append({
+            "kind": "defensive_fill",
+            "badge": "补齐防守短板",
+            "title": f"本期预算优先留出 ¥{defensive_gap_cash:,.0f} 补配压舱资产",
+            "detail": f"当前科技占比 {diagnosis['tech_high_vol_weight_pct']}% 且防守资产仅 {diagnosis['defensive_weight_pct']}%，建议在支付宝新增 1 只稳健压舱基金（参考：{opts or '国债/黄金/红利'}）。",
+            "tone": "opportunity",
+        })
+
+    if buy_items:
+        buy_desc = "、".join(
+            f"{b['fund_name']}（{b['fund_code']}）¥{b['suggested_amount']:,.0f}" for b in buy_items[:4]
+        )
+        steps.append({
+            "kind": "buy",
+            "badge": "本期定投买入",
+            "title": f"现有持仓按低位优先共买 ¥{action_plan.get('total_allocated', 0):,.0f}",
+            "detail": f"支付宝下单明细：{buy_desc}" + (f"；另留 ¥{reserve_cash:,.0f} 现金待低位。" if reserve_cash >= 10 and defensive_gap_cash == 0 else "。"),
+            "tone": "good",
+        })
+
+    if not steps:
+        steps.append({
+            "kind": "hold",
+            "badge": "今日无需折腾",
+            "title": "安心持有，管住手就是最好的操作",
+            "detail": "当前没有触发止盈，也没有急需补仓的低位缺口，等下一次定投日再来查看即可。",
+            "tone": "neutral",
+        })
+
+    timing_hint = (
+        "现在正处于 14:30–15:00 尾盘决策窗，确认无误可直接去支付宝执行。"
+        if trading_window.get("is_decision_window")
+        else (
+            "建议等到交易日 14:30–14:55 再去支付宝统一下单，既能看清当天涨跌又不误 15:00 截止。"
+            if trading_window.get("phase") != "after_hours"
+            else "今日已过 15:00 截止，可先记下清单，明早或明天 14:30 后再执行。"
+        )
+    )
+
+    return {
+        "headline": f"今天只需关注这 {len(steps)} 件事（{diagnosis.get('health_grade', '组合体检')} · {diagnosis.get('health_score', 0)}分）",
+        "timing_hint": timing_hint,
+        "sell_proceeds_total": sell_proceeds_total,
+        "defensive_fill_amount": defensive_gap_cash,
+        "steps": steps,
     }
 
 
@@ -942,17 +1238,17 @@ def compute_erp_thermometer(raw_erp: dict[str, Any]) -> dict[str, Any]:
     div_spread = round(div_y - bond_y, 2)
 
     if erp >= 5.5:
-        zone, tone = "历史极高性价比·股票黄金区", "opportunity"
-        advice = f"沪深300盈利收益率({earnings_yield:.2f}%)高出10年国债({bond_y:.2f}%)达 {erp:.2f}%，股票资产中长期赔率极佳，适合坚定分批定投权益。"
+        zone, tone = "股票非常划算·黄金布局区", "opportunity"
+        advice = f"买沪深300的盈利回报（{earnings_yield:.2f}%）比存 10 年国债（{bond_y:.2f}%）高出 {erp:.2f}%，股票中长期性价比极高，适合坚持分批定投。"
     elif erp >= 4.2:
-        zone, tone = "性价比偏高·适合稳步布局", "good"
-        advice = f"股债性价比 ERP 为 {erp:.2f}%（且沪深300股息率 {div_y:.2f}% 比国债高 {div_spread:+.2f}%），股市整体处于舒适布局区间。"
+        zone, tone = "股票较划算·适合稳步买", "good"
+        advice = f"股票比国债多赚 {erp:.2f}%（且沪深300股息率 {div_y:.2f}% 比国债高 {div_spread:+.2f}%），股市整体处于舒适布局区间。"
     elif erp >= 2.8:
         zone, tone = "股债均衡·按计划配置", "neutral"
-        advice = f"股债性价比 ERP 为 {erp:.2f}%，股市不贵也不极端便宜，保持股债黄金均衡配置即可。"
+        advice = f"股票比国债多赚 {erp:.2f}%，股市不贵也不极端便宜，保持股债黄金均衡配置即可。"
     else:
-        zone, tone = "股票相对偏贵·重视防守止盈", "risk"
-        advice = f"股债性价比 ERP 降至 {erp:.2f}%，股票相对无风险国债吸引力下降，切忌追高，注重分批止盈与债基防守。"
+        zone, tone = "股票偏贵·重视防守止盈", "risk"
+        advice = f"股票相比国债的超额回报降至 {erp:.2f}%，切忌追高，重点做好分批止盈与国债防守。"
 
     return {
         "available": True,
@@ -1152,7 +1448,11 @@ def get_alipay_trading_window(now: datetime | None = None) -> dict[str, Any]:
     }
 
 
-def has_recent_7d_buy(transactions: list[dict[str, Any]], today: date | None = None) -> bool:
+def has_recent_7d_buy(
+    transactions: list[dict[str, Any]],
+    today: date | None = None,
+    first_buy_date: str = "",
+) -> bool:
     ref = today or date.today()
     for tx in transactions:
         if tx.get("tx_type") != "buy":
@@ -1163,6 +1463,13 @@ def has_recent_7d_buy(transactions: list[dict[str, Any]], today: date | None = N
                 return True
         except ValueError:
             continue
+    if not transactions and first_buy_date:
+        try:
+            fd = date.fromisoformat(str(first_buy_date)[:10])
+            if 0 <= (ref - fd).days < 7:
+                return True
+        except ValueError:
+            pass
     return False
 
 

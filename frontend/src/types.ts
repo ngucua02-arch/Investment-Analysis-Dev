@@ -86,6 +86,8 @@ export interface EnrichedHolding {
   cost_amount: number
   current_amount: number
   shares: number
+  nav_price?: number
+  nav_date?: string
   target_weight: number
   stop_profit_pct: number
   is_demo: boolean
@@ -95,6 +97,7 @@ export interface EnrichedHolding {
   profit_pct: number
   today_est_pct: number
   today_est_profit: number
+  prev_session_est_pct?: number
   xirr_pct: number | null
   weight_pct: number
   tx_count: number
@@ -120,8 +123,42 @@ export interface ActionPlan {
   budget: number
   total_allocated: number
   reserve_cash: number
+  defensive_gap_cash?: number
   items: ActionPlanItem[]
   summary: string
+}
+
+export interface PortfolioDiagnosis {
+  health_score: number
+  health_grade: string
+  health_tone: string
+  tech_high_vol_weight_pct: number
+  defensive_weight_pct: number
+  is_missing_defensive: boolean
+  is_tech_heavy: boolean
+  red_flags: { title: string; detail: string; tone: string }[]
+  missing_ballast_options: {
+    fund_code: string
+    fund_name: string
+    category: string
+    role: string
+  }[]
+}
+
+export interface TodayPlanStep {
+  kind: string
+  badge: string
+  title: string
+  detail: string
+  tone: string
+}
+
+export interface TodayPlan {
+  headline: string
+  timing_hint: string
+  sell_proceeds_total: number
+  defensive_fill_amount: number
+  steps: TodayPlanStep[]
 }
 
 export interface SellPlanItem {
@@ -191,10 +228,14 @@ export interface DashboardData {
     total_profit_pct: number
     today_est_profit: number
     today_est_pct: number
+    today_est_is_live?: boolean
+    today_est_status_text?: string
+    prev_session_est_pct?: number
     xirr_pct: number | null
     avg_temperature: number | null
     weighted_max_drawdown_pct: number
     health_score: number
+    health_grade?: string
     holding_count: number
     has_demo_data: boolean
     updated_at: string
@@ -203,6 +244,8 @@ export interface DashboardData {
   trading_window: TradingWindow
   category_breakdown: { category: string; amount: number; weight_pct: number }[]
   holdings: EnrichedHolding[]
+  diagnosis?: PortfolioDiagnosis
+  today_plan?: TodayPlan
   action_plan: ActionPlan
   sell_plan: SellPlan
   stress_test: StressTest
@@ -224,6 +267,7 @@ export interface TransactionRecord {
   synced_holding?: number
   cost_delta?: number | null
   curr_delta?: number | null
+  shares_delta?: number | null
 }
 
 export interface HoldingDetail {

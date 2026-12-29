@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { Newspaper, RefreshCw, Sparkles, Filter } from 'lucide-react'
 import { api } from '../api'
 import type { NewsResponse } from '../types'
+import { MarkdownBox } from './MarkdownBox'
 
 export function NewsPage() {
   const [data, setData] = useState<NewsResponse | null>(null)
@@ -195,14 +196,14 @@ export function NewsPage() {
 
                 {aiNotes[item.id] && (
                   <div
-                    className="mt-3 p-3.5 rounded-lg text-sm whitespace-pre-wrap leading-relaxed"
+                    className="mt-3 p-3.5 rounded-lg"
                     style={{
                       backgroundColor: 'var(--accent-soft)',
                       borderLeft: '3px solid var(--accent)',
                       color: 'var(--text-primary)',
                     }}
                   >
-                    {aiNotes[item.id]}
+                    <MarkdownBox content={aiNotes[item.id]} />
                   </div>
                 )}
               </article>

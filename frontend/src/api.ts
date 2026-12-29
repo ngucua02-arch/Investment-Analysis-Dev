@@ -1,11 +1,14 @@
 import type {
   AIConfigView,
   AIPreset,
+  BacktestResult,
   CatalogItem,
   DashboardData,
   HoldingDetail,
   MinuteSeries,
   NewsResponse,
+  NotifyChannelDef,
+  NotifyConfigView,
   PlanConfig,
   RadarData,
   SectorHotItem,
@@ -74,6 +77,55 @@ export const api = {
       details: Record<string, unknown>[]
     }>('/api/holdings/sync-nav', {
       method: 'POST',
+    }),
+
+  parseScreenshot: (imageBase64: string) =>
+    request<{
+      parsed: {
+        fund_code: string
+        current_amount: number | null
+        profit_amount: number | null
+        cost_amount: number | null
+        cost_nav: number | null
+        shares: number | null
+        nav_price: number | null
+        nav_date: string
+        reconciled_notes: string[]
+      }
+      resolved: CatalogItem | null
+    }>('/api/holdings/parse-screenshot', {
+      method: 'POST',
+      body: JSON.stringify({ image_base64: imageBase64 }),
+    }),
+
+  getBacktest: (budget?: number, stopProfitPct?: number) => {
+    const qs = new URLSearchParams()
+    if (budget !== undefined) qs.set('budget', String(budget))
+    if (stopProfitPct !== undefined) qs.set('stop_profit_pct', String(stopProfitPct))
+    const q = qs.toString()
+    return request<BacktestResult>(`/api/backtest${q ? `?${q}` : ''}`)
+  },
+
+  getNotifyConfig: () =>
+    request<{ config: NotifyConfigView; channels: Record<string, NotifyChannelDef> }>('/api/notify/config'),
+
+  saveNotifyConfig: (payload: {
+    enabled: boolean
+    channel: string
+    webhook_url: string
+    push_time: string
+  }) => request('/api/notify/config', { method: 'PUT', body: JSON.stringify(payload) }),
+
+  testNotify: (expectedVersion?: number) =>
+    request<{ ok: boolean; message: string }>('/api/notify/test', {
+      method: 'POST',
+      body: JSON.stringify({ expected_version: expectedVersion ?? null }),
+    }),
+
+  sendNotifyNow: (expectedVersion?: number) =>
+    request<{ ok: boolean; message: string }>('/api/notify/send-now', {
+      method: 'POST',
+      body: JSON.stringify({ expected_version: expectedVersion ?? null }),
     }),
 
   listTransactions: (fundCode?: string) =>

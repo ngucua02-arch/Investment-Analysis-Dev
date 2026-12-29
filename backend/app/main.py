@@ -1,7 +1,10 @@
-"""FastAPI entrypoint for Compound Compass V3 (Alipay Off-Market ETF Desktop Workbench)."""
+"""FastAPI entrypoint for Compound Compass V5 (Alipay Off-Market ETF Desktop Workbench)."""
 
 from __future__ import annotations
 
+import logging
+import threading
+import time
 from datetime import date, datetime
 from typing import Any
 
@@ -31,7 +34,9 @@ from .services.analytics import (
     compute_etf_metrics,
     compute_market_sector_hotboard,
     compute_portfolio_diagnosis,
+    compute_recovery_plan,
     compute_smart_money_radar,
+    compute_strategy_backtest,
     compute_stress_test,
     generate_dca_action_plan,
     generate_sell_action_plan,
@@ -39,6 +44,17 @@ from .services.analytics import (
     has_recent_7d_buy,
 )
 from .services.market_data import MarketDataService, market_service as default_market
+from .services.notifier import (
+    NOTIFY_CHANNELS,
+    format_today_plan_message,
+    mask_webhook_url,
+    send_webhook_notification,
+    validate_webhook_url,
+)
+from .services.screenshot_ocr import run_windows_ocr_on_base64
+
+APP_VERSION = "5.0.0"
+logger = logging.getLogger(__name__)
 
 
 # ----------------------------------------------------------------------
@@ -55,9 +71,10 @@ class HoldingInput(BaseModel):
     index_code: str | None = None
     index_name: str | None = None
     is_qdii: bool | None = None
-    cost_amount: float = Field(ge=0)
-    current_amount: float = Field(ge=0)
+    cost_amount: float = Field(default=0.0, ge=0)
+    current_amount: float = Field(default=0.0, ge=0)
     shares: float = Field(default=0.0, ge=0)
+    cost_nav: float = Field(default=0.0, ge=0)
     target_weight: float = Field(default=15.0, ge=0, le=100)
     stop_profit_pct: float = Field(default=25.0, ge=5, le=300)
     first_buy_date: str = ""
@@ -72,9 +89,26 @@ class HoldingPatchInput(BaseModel):
     etf_name: str | None = None
     cost_amount: float | None = Field(default=None, ge=0)
     current_amount: float | None = Field(default=None, ge=0)
+    shares: float | None = Field(default=None, ge=0)
+    cost_nav: float | None = Field(default=None, ge=0)
     target_weight: float | None = Field(default=None, ge=0, le=100)
     stop_profit_pct: float | None = Field(default=None, ge=5, le=300)
     notes: str | None = None
+    expected_version: int | None = None
+
+
+class ScreenshotParseRequest(BaseModel):
+    image_base64: str = Field(..., min_length=20)
+
+
+class NotifyConfigInput(BaseModel):
+    enabled: bool = False
+    channel: str = "feishu"
+    webhook_url: str = ""
+    push_time: str = Field(default="14:35", pattern=r"^([01]\d|2[0-3]):[0-5]\d$")
+
+
+class NotifyActionRequest(BaseModel):
     expected_version: int | None = None
 
 
@@ -200,7 +234,8 @@ def _sync_non_demo_holdings_nav(
     targets = [
         h["fund_code"]
         for h in holdings
-        if int(h.get("is_demo", 0)) == 0 and float(h.get("current_amount") or 0.0) > 0
+        if int(h.get("is_demo", 0)) == 0
+        and (float(h.get("current_amount") or 0.0) > 0 or float(h.get("shares") or 0.0) > 0)
     ]
     if not targets:
         return {"checked_count": 0, "fetched_count": 0, "failed_count": 0, "synced_count": 0, "details": []}
@@ -418,6 +453,7 @@ def build_portfolio_snapshot(
 
     action_plan = generate_dca_action_plan(enriched, plan_config, diagnosis=diagnosis)
     sell_plan = generate_sell_action_plan(enriched, plan_config)
+    recovery_plan = compute_recovery_plan(enriched, plan_config)
     today_plan = build_unified_today_plan(action_plan, sell_plan, diagnosis, trading_window)
 
     total_profit = round(total_amount - total_cost, 2)
@@ -446,6 +482,7 @@ def build_portfolio_snapshot(
     }
 
     return {
+        "app_version": APP_VERSION,
         "summary": {
             "total_cost": round(total_cost, 2),
             "total_amount": round(total_amount, 2),
@@ -473,6 +510,7 @@ def build_portfolio_snapshot(
         "today_plan": today_plan,
         "action_plan": action_plan,
         "sell_plan": sell_plan,
+        "recovery_plan": recovery_plan,
         "stress_test": stress_test,
         "risk_profiles": RISK_PROFILES,
         "correlation": correlation,
@@ -484,7 +522,7 @@ def create_app(
     database: Database = default_db,
     market: MarketDataService = default_market,
 ) -> FastAPI:
-    app = FastAPI(title="复利罗盘 Compound Compass API", version="4.0.0")
+    app = FastAPI(title="复利罗盘 Compound Compass API", version=APP_VERSION)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
@@ -714,6 +752,40 @@ def create_app(
             else resolved.get("mapping_status", "unmapped" if not etf_code else "inferred")
         )
 
+        shares_val = round(payload.shares, 4)
+        cost_nav_val = round(payload.cost_nav, 4)
+        cost_amt_val = round(payload.cost_amount, 2)
+        curr_amt_val = round(payload.current_amount, 2)
+        nav_price_val = 0.0
+        nav_date_val = ""
+
+        # Require paired amount inputs (cost & current both > 0) OR paired (shares & cost_nav both > 0)
+        # so single-sided partial payloads can NEVER zero out an existing holding's cost or value!
+        has_amount_pair = cost_amt_val > 0 and curr_amt_val > 0
+        has_share_pair = shares_val > 0 and cost_nav_val > 0
+        if not has_amount_pair and not has_share_pair:
+            raise HTTPException(
+                status_code=400,
+                detail="请成对填写「投入成本 + 持有金额」，或成对填写支付宝「持有份额 + 持仓成本价」。",
+            )
+
+        # Support Alipay-native "shares + cost_nav" direct entry with exact cost & official NAV valuation
+        if shares_val > 0 and cost_nav_val > 0 and cost_amt_val <= 0:
+            cost_amt_val = round(shares_val * cost_nav_val, 2)
+        if shares_val > 0 and curr_amt_val <= 0:
+            nav_info = market.get_latest_official_nav(code) if hasattr(market, "get_latest_official_nav") else None
+            if nav_info and float(nav_info.get("nav_price") or 0) > 0:
+                nav_price_val = float(nav_info["nav_price"])
+                nav_date_val = str(nav_info.get("nav_date") or "")
+                curr_amt_val = round(shares_val * nav_price_val, 2)
+            else:
+                raise HTTPException(
+                    status_code=400,
+                    detail="暂未拉取到该基金最新官方净值，请顺手填写支付宝「持有金额」后再保存，避免零估值。",
+                )
+        if cost_nav_val <= 0 and shares_val > 0 and cost_amt_val > 0:
+            cost_nav_val = round(cost_amt_val / shares_val, 4)
+
         record = {
             "fund_code": code,
             "fund_name": (payload.fund_name or resolved["fund_name"]).strip(),
@@ -726,9 +798,12 @@ def create_app(
             "index_name": payload.index_name if payload.index_name is not None else resolved["index_name"],
             "is_qdii": 1 if (payload.is_qdii if payload.is_qdii is not None else resolved["is_qdii"]) else 0,
             "mapping_status": mapping_status,
-            "cost_amount": round(payload.cost_amount, 2),
-            "current_amount": round(payload.current_amount, 2),
-            "shares": round(payload.shares, 4),
+            "cost_amount": cost_amt_val,
+            "current_amount": curr_amt_val,
+            "shares": shares_val,
+            "cost_nav": cost_nav_val,
+            "nav_price": nav_price_val,
+            "nav_date": nav_date_val,
             "target_weight": round(payload.target_weight, 2),
             "stop_profit_pct": round(payload.stop_profit_pct, 2),
             "is_demo": 0,
@@ -750,12 +825,25 @@ def create_app(
             )
         was_demo = bool(existing.get("is_demo", 0))
         updates = payload.model_dump(exclude_none=True, exclude={"expected_version"})
-        for k in ("fund_name", "category", "share_class", "cost_amount", "current_amount", "target_weight", "stop_profit_pct", "notes"):
+        for k in ("fund_name", "category", "share_class", "cost_amount", "current_amount", "shares", "cost_nav", "target_weight", "stop_profit_pct", "notes"):
             if k in updates:
                 existing[k] = updates[k]
-        if "current_amount" in updates:
-            nav_px = float(existing.get("nav_price") or 0.0)
+
+        # Reconcile shares / cost_nav / cost_amount / current_amount cleanly
+        sh_now = float(existing.get("shares") or 0.0)
+        cn_now = float(existing.get("cost_nav") or 0.0)
+        nav_px = float(existing.get("nav_price") or 0.0)
+        if ("shares" in updates or "cost_nav" in updates) and "cost_amount" not in updates:
+            if sh_now > 0 and cn_now > 0:
+                existing["cost_amount"] = round(sh_now * cn_now, 2)
+        if "shares" in updates and "current_amount" not in updates and sh_now > 0 and nav_px > 0:
+            existing["current_amount"] = round(sh_now * nav_px, 2)
+        if "current_amount" in updates and "shares" not in updates:
             existing["shares"] = round(float(existing["current_amount"]) / nav_px, 4) if nav_px > 0 else 0.0
+            sh_now = float(existing["shares"])
+        if "cost_amount" in updates and "cost_nav" not in updates and sh_now > 0:
+            existing["cost_nav"] = round(float(existing["cost_amount"]) / sh_now, 4)
+
         if "etf_code" in updates:
             ec = str(updates["etf_code"]).strip()
             existing["etf_code"] = ec
@@ -785,6 +873,33 @@ def create_app(
     @app.post("/api/holdings/sync-nav")
     def sync_holdings_nav() -> dict[str, Any]:
         return _sync_non_demo_holdings_nav(database, market, force_refresh=True)
+
+    @app.post("/api/holdings/parse-screenshot")
+    def parse_holding_screenshot(payload: ScreenshotParseRequest) -> dict[str, Any]:
+        try:
+            parsed = run_windows_ocr_on_base64(payload.image_base64)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+        resolved = market.resolve_fund_info(parsed["fund_code"]) if parsed.get("fund_code") else None
+        return {"parsed": parsed, "resolved": resolved}
+
+    @app.get("/api/backtest")
+    def get_strategy_backtest(
+        budget: float | None = Query(default=None, ge=100),
+        stop_profit_pct: float | None = Query(default=None, ge=5, le=200),
+    ) -> dict[str, Any]:
+        snap = build_portfolio_snapshot(database, market, force_refresh_quotes=False)
+        cfg = snap["plan_config"]
+        etf_codes = [h["etf_code"] for h in snap["holdings"] if h.get("etf_code") and h.get("mapping_status") != "unmapped"]
+        histories = market.batch_get_etf_histories(etf_codes, days=750)
+        return compute_strategy_backtest(
+            snap["holdings"],
+            histories,
+            monthly_budget=budget if budget is not None else float(cfg.get("dca_budget", 3000.0)),
+            stop_profit_pct=stop_profit_pct if stop_profit_pct is not None else float(cfg.get("stop_profit_pct", 25.0)),
+        )
 
     @app.delete("/api/holdings/{fund_code}")
     def delete_holding(fund_code: str) -> dict[str, Any]:
@@ -969,6 +1084,135 @@ def create_app(
         cfg = database.get_setting("ai_config", {})
         cats = sorted({h["category"] for h in database.list_holdings()})
         return ai_service.interpret_news(cfg, payload.title, payload.content, cats)
+
+    # ------------------------------------------------------------------
+    # Mobile Webhook Push Notifications (14:35 Daily Decision Alert, V5)
+    # ------------------------------------------------------------------
+    @app.get("/api/notify/config")
+    def get_notify_config() -> dict[str, Any]:
+        cfg = database.get_setting(
+            "notify_config",
+            {"enabled": False, "channel": "feishu", "webhook_url": "", "push_time": "14:35", "last_sent_date": ""},
+        )
+        raw_url = str(cfg.get("webhook_url", ""))
+        masked = {
+            "enabled": bool(cfg.get("enabled", False)),
+            "channel": cfg.get("channel", "feishu"),
+            "push_time": cfg.get("push_time", "14:35"),
+            "last_sent_date": cfg.get("last_sent_date", ""),
+            "version": int(cfg.get("version", 1)),
+            "has_webhook": bool(raw_url.strip()),
+            "webhook_masked": mask_webhook_url(raw_url),
+        }
+        return {"config": masked, "channels": NOTIFY_CHANNELS}
+
+    @app.put("/api/notify/config")
+    def save_notify_config(payload: NotifyConfigInput) -> dict[str, Any]:
+        existing = database.get_setting("notify_config", {})
+        url = payload.webhook_url.strip()
+        if not url and existing.get("webhook_url") and payload.channel == existing.get("channel"):
+            url = str(existing["webhook_url"])
+        if url:
+            try:
+                url = validate_webhook_url(url)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if payload.enabled and not url:
+            raise HTTPException(status_code=400, detail="开启定时推送前请先填写有效的 Webhook 地址。")
+        saved = database.save_notify_config_atomic(
+            {
+                "enabled": bool(payload.enabled and url),
+                "channel": payload.channel if payload.channel in NOTIFY_CHANNELS else "custom",
+                "webhook_url": url,
+                "push_time": payload.push_time,
+            }
+        )
+        return {"saved": True, "enabled": saved["enabled"], "version": saved["version"]}
+
+    @app.post("/api/notify/test")
+    def test_notify(payload: NotifyActionRequest | None = None) -> dict[str, Any]:
+        cfg = database.get_setting("notify_config", {})
+        cur_ver = int(cfg.get("version", 1))
+        if payload and payload.expected_version is not None and payload.expected_version != cur_ver:
+            raise HTTPException(
+                status_code=409,
+                detail="推送配置已在其他窗口变更，请刷新页面核对最新接收地址后再测试。",
+            )
+        url = str(cfg.get("webhook_url", "")).strip()
+        if not url:
+            return {"ok": False, "message": "请先保存 Webhook 地址后再测试推送。"}
+        return send_webhook_notification(
+            str(cfg.get("channel", "feishu")),
+            url,
+            f"复利罗盘 v{APP_VERSION} · 推送连通测试成功",
+            "恭喜！你的手机推送通道已打通。交易日到达设定时间后，系统会自动发送今日操作单与风控提醒。",
+        )
+
+    @app.post("/api/notify/send-now")
+    def send_notify_now(payload: NotifyActionRequest | None = None) -> dict[str, Any]:
+        cfg_before = database.get_setting("notify_config", {})
+        ver_before = int(cfg_before.get("version", 1))
+        if payload and payload.expected_version is not None and payload.expected_version != ver_before:
+            raise HTTPException(
+                status_code=409,
+                detail="推送配置已在其他窗口变更，请刷新页面核对最新接收地址后再发送。",
+            )
+        url = str(cfg_before.get("webhook_url", "")).strip()
+        if not url:
+            return {"ok": False, "message": "请先保存 Webhook 地址后再推送今日操作单。"}
+        snap = build_portfolio_snapshot(database, market, force_refresh_quotes=True)
+        # Re-verify config version right before sending so stale config never fires or overwrites newer settings
+        cfg_now = database.get_setting("notify_config", {})
+        if int(cfg_now.get("version", 1)) != ver_before or not str(cfg_now.get("webhook_url", "")).strip():
+            return {"ok": False, "message": "推送配置在准备期间已变更，已中止旧配置发送，请重新触发。"}
+        title, body = format_today_plan_message(snap)
+        res = send_webhook_notification(str(cfg_now.get("channel", "feishu")), str(cfg_now["webhook_url"]), title, body)
+        if res.get("ok"):
+            database.mark_notify_sent_if_version(ver_before, date.today().isoformat())
+        return res
+
+    # Lightweight background daemon for weekday 14:35 scheduled push (only on default live DB)
+    if database is default_db:
+        def _notify_scheduler_loop() -> None:
+            while True:
+                time.sleep(30)
+                try:
+                    now_dt = datetime.now()
+                    if now_dt.weekday() >= 5:
+                        continue
+                    cfg = database.get_setting("notify_config", {})
+                    if not cfg.get("enabled") or not str(cfg.get("webhook_url", "")).strip():
+                        continue
+                    today_s = now_dt.date().isoformat()
+                    if str(cfg.get("last_sent_date", "")) == today_s:
+                        continue
+                    target_hm = str(cfg.get("push_time", "14:35"))
+                    if now_dt.strftime("%H:%M") >= target_hm:
+                        ver_before = int(cfg.get("version", 1))
+                        snap = build_portfolio_snapshot(database, market, force_refresh_quotes=True)
+                        # Re-check latest config right before external push!
+                        cfg_now = database.get_setting("notify_config", {})
+                        if (
+                            int(cfg_now.get("version", 1)) != ver_before
+                            or not cfg_now.get("enabled")
+                            or not str(cfg_now.get("webhook_url", "")).strip()
+                            or str(cfg_now.get("last_sent_date", "")) == today_s
+                        ):
+                            continue
+                        title, body = format_today_plan_message(snap)
+                        res = send_webhook_notification(
+                            str(cfg_now.get("channel", "feishu")),
+                            str(cfg_now["webhook_url"]),
+                            title,
+                            body,
+                        )
+                        if res.get("ok"):
+                            database.mark_notify_sent_if_version(ver_before, today_s)
+                except Exception as exc:
+                    logger.warning("Scheduled webhook push check failed: %s", exc)
+
+        t = threading.Thread(target=_notify_scheduler_loop, daemon=True, name="compass-webhook-scheduler")
+        t.start()
 
     # Serve production frontend static build
     frontend_dist = get_frontend_dist_dir()

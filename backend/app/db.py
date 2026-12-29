@@ -102,6 +102,7 @@ class Database:
                     cost_amount REAL NOT NULL DEFAULT 0,
                     current_amount REAL NOT NULL DEFAULT 0,
                     shares REAL NOT NULL DEFAULT 0,
+                    cost_nav REAL NOT NULL DEFAULT 0,
                     nav_price REAL NOT NULL DEFAULT 0,
                     nav_date TEXT NOT NULL DEFAULT '',
                     target_weight REAL NOT NULL DEFAULT 0,
@@ -178,6 +179,10 @@ class Database:
                 conn.execute(
                     "ALTER TABLE holdings ADD COLUMN nav_date TEXT NOT NULL DEFAULT ''"
                 )
+            if "cost_nav" not in cols:
+                conn.execute(
+                    "ALTER TABLE holdings ADD COLUMN cost_nav REAL NOT NULL DEFAULT 0"
+                )
             tx_cols = {
                 row["name"] for row in conn.execute("PRAGMA table_info(transactions)").fetchall()
             }
@@ -218,6 +223,17 @@ class Database:
                         "model": "deepseek-chat",
                         "api_key": "",
                         "enabled": False,
+                    },
+                    ensure_ascii=False,
+                ),
+                "notify_config": json.dumps(
+                    {
+                        "enabled": False,
+                        "channel": "feishu",
+                        "webhook_url": "",
+                        "push_time": "14:35",
+                        "last_sent_date": "",
+                        "version": 1,
                     },
                     ensure_ascii=False,
                 ),
@@ -294,10 +310,10 @@ class Database:
             return dict(row) if row else None
 
     def upsert_holding(self, data: dict[str, Any]) -> dict[str, Any]:
-        payload = {"mapping_status": "confirmed", "nav_price": 0.0, "nav_date": "", **data}
+        payload = {"mapping_status": "confirmed", "cost_nav": 0.0, "nav_price": 0.0, "nav_date": "", **data}
         with self.write_tx() as conn:
             existing = conn.execute(
-                "SELECT nav_price, nav_date, current_amount, shares FROM holdings WHERE fund_code = ?",
+                "SELECT nav_price, nav_date, current_amount, shares, cost_nav FROM holdings WHERE fund_code = ?",
                 (payload["fund_code"],),
             ).fetchone()
             if existing:
@@ -309,13 +325,15 @@ class Database:
                     payload["nav_date"] = ex_date
                     if float(payload.get("shares") or 0.0) <= 0 and float(payload["current_amount"]) > 0:
                         payload["shares"] = round(float(payload["current_amount"]) / ex_nav, 4)
+            if float(payload.get("cost_nav") or 0.0) <= 0 and float(payload.get("shares") or 0.0) > 0 and float(payload.get("cost_amount") or 0.0) > 0:
+                payload["cost_nav"] = round(float(payload["cost_amount"]) / float(payload["shares"]), 4)
             conn.execute(
                 """
                 INSERT INTO holdings (
                     fund_code, fund_name, category, share_class,
                     etf_code, etf_market, etf_name, index_code, index_name,
                     is_qdii, mapping_status, version, cost_amount, current_amount, shares,
-                    nav_price, nav_date,
+                    cost_nav, nav_price, nav_date,
                     target_weight, stop_profit_pct, is_demo, first_buy_date, notes,
                     updated_at
                 )
@@ -323,7 +341,7 @@ class Database:
                     :fund_code, :fund_name, :category, :share_class,
                     :etf_code, :etf_market, :etf_name, :index_code, :index_name,
                     :is_qdii, :mapping_status, 1, :cost_amount, :current_amount, :shares,
-                    :nav_price, :nav_date,
+                    :cost_nav, :nav_price, :nav_date,
                     :target_weight, :stop_profit_pct, :is_demo, :first_buy_date, :notes,
                     CURRENT_TIMESTAMP
                 )
@@ -342,6 +360,7 @@ class Database:
                     cost_amount = excluded.cost_amount,
                     current_amount = excluded.current_amount,
                     shares = excluded.shares,
+                    cost_nav = excluded.cost_nav,
                     nav_price = excluded.nav_price,
                     nav_date = excluded.nav_date,
                     target_weight = excluded.target_weight,
@@ -428,6 +447,7 @@ class Database:
                         cost_amount = :cost_amount,
                         current_amount = :current_amount,
                         shares = :shares,
+                        cost_nav = :cost_nav,
                         target_weight = :target_weight,
                         stop_profit_pct = :stop_profit_pct,
                         is_demo = :is_demo,
@@ -456,6 +476,7 @@ class Database:
                         cost_amount = :cost_amount,
                         current_amount = :current_amount,
                         shares = :shares,
+                        cost_nav = :cost_nav,
                         target_weight = :target_weight,
                         stop_profit_pct = :stop_profit_pct,
                         is_demo = :is_demo,
@@ -586,13 +607,14 @@ class Database:
 
             if sync_holding:
                 was_demo = bool(h.get("is_demo", 0))
+                new_cost_nav = round(new_cost / new_shares, 4) if new_shares > 0 else 0.0
                 conn.execute(
                     """
                     UPDATE holdings
-                    SET cost_amount = ?, current_amount = ?, shares = ?, is_demo = 0, version = version + 1, updated_at = CURRENT_TIMESTAMP
+                    SET cost_amount = ?, current_amount = ?, shares = ?, cost_nav = ?, is_demo = 0, version = version + 1, updated_at = CURRENT_TIMESTAMP
                     WHERE fund_code = ?
                     """,
-                    (new_cost, new_curr, new_shares, data["fund_code"]),
+                    (new_cost, new_curr, new_shares, new_cost_nav, data["fund_code"]),
                 )
                 if was_demo:
                     conn.execute(
@@ -676,13 +698,14 @@ class Database:
                     # Same-day (or unanchored) rollback: restore exact user market value before this tx
                     new_curr = round(max(0.0, curr_val - float(tx["curr_delta"])), 2)
 
+                new_cost_nav = round(new_cost / new_shares, 4) if new_shares > 0 else 0.0
                 conn.execute(
                     """
                     UPDATE holdings
-                    SET cost_amount = ?, current_amount = ?, shares = ?, version = version + 1, updated_at = CURRENT_TIMESTAMP
+                    SET cost_amount = ?, current_amount = ?, shares = ?, cost_nav = ?, version = version + 1, updated_at = CURRENT_TIMESTAMP
                     WHERE fund_code = ?
                     """,
-                    (new_cost, new_curr, new_shares, tx["fund_code"]),
+                    (new_cost, new_curr, new_shares, new_cost_nav, tx["fund_code"]),
                 )
                 did_rollback = True
             return True, did_rollback
@@ -704,21 +727,44 @@ class Database:
             if int(h.get("is_demo", 0)) == 1:
                 return None
             curr_val = float(h.get("current_amount") or 0.0)
-            if curr_val <= 0:
-                return None
             prev_date = str(h.get("nav_date") or "")
             shares_val = float(h.get("shares") or 0.0)
+            if curr_val <= 0 and shares_val <= 0:
+                return None
+
+            if curr_val <= 0 and shares_val > 0:
+                # Recover a positive-shares / zero-valuation holding as soon as official NAV succeeds
+                new_curr = round(shares_val * nav_price, 2)
+                conn.execute(
+                    """
+                    UPDATE holdings
+                    SET current_amount = ?, nav_price = ?, nav_date = ?, version = version + 1, updated_at = CURRENT_TIMESTAMP
+                    WHERE fund_code = ?
+                    """,
+                    (new_curr, round(nav_price, 6), nav_date, fund_code),
+                )
+                return {
+                    "action": "rolled",
+                    "fund_code": fund_code,
+                    "nav_date": nav_date,
+                    "nav_price": nav_price,
+                    "prev_amount": 0.0,
+                    "current_amount": new_curr,
+                }
 
             if not prev_date or shares_val <= 0:
                 # First anchor: preserve user's explicitly entered shares (>0); only back-calculate when shares missing!
                 anchored_shares = shares_val if shares_val > 0 else round(curr_val / nav_price, 4)
+                cost_amt = float(h.get("cost_amount") or 0.0)
+                ex_cost_nav = float(h.get("cost_nav") or 0.0)
+                anchored_cost_nav = ex_cost_nav if ex_cost_nav > 0 else (round(cost_amt / anchored_shares, 4) if anchored_shares > 0 and cost_amt > 0 else 0.0)
                 conn.execute(
                     """
                     UPDATE holdings
-                    SET shares = ?, nav_price = ?, nav_date = ?, updated_at = CURRENT_TIMESTAMP
+                    SET shares = ?, cost_nav = ?, nav_price = ?, nav_date = ?, updated_at = CURRENT_TIMESTAMP
                     WHERE fund_code = ?
                     """,
-                    (anchored_shares, round(nav_price, 6), nav_date, fund_code),
+                    (anchored_shares, anchored_cost_nav, round(nav_price, 6), nav_date, fund_code),
                 )
                 return {
                     "action": "anchored",
@@ -847,6 +893,46 @@ class Database:
                 "SELECT * FROM watchlist_targets WHERE fund_code = ?", (data["fund_code"],)
             ).fetchone()
             return (dict(row) if row else data), created
+
+    def save_notify_config_atomic(self, patch: dict[str, Any]) -> dict[str, Any]:
+        """Atomically update notify_config and bump version to prevent scheduler races."""
+        with self.write_tx() as conn:
+            row = conn.execute("SELECT value FROM settings WHERE key = 'notify_config'").fetchone()
+            existing = json.loads(row["value"]) if row else {}
+            new_ver = int(existing.get("version", 1)) + 1
+            merged = {
+                "enabled": bool(patch.get("enabled", False)),
+                "channel": patch.get("channel", existing.get("channel", "feishu")),
+                "webhook_url": patch.get("webhook_url", existing.get("webhook_url", "")),
+                "push_time": patch.get("push_time", existing.get("push_time", "14:35")),
+                "last_sent_date": str(existing.get("last_sent_date", "")),
+                "version": new_ver,
+            }
+            conn.execute(
+                """
+                INSERT INTO settings (key, value, updated_at)
+                VALUES ('notify_config', ?, CURRENT_TIMESTAMP)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP
+                """,
+                (json.dumps(merged, ensure_ascii=False),),
+            )
+            return merged
+
+    def mark_notify_sent_if_version(self, expected_version: int, sent_date: str) -> bool:
+        """Atomically update only last_sent_date if notify_config version still matches (never clobbers newer config)."""
+        with self.write_tx() as conn:
+            row = conn.execute("SELECT value FROM settings WHERE key = 'notify_config'").fetchone()
+            if not row:
+                return False
+            cfg = json.loads(row["value"])
+            if int(cfg.get("version", 1)) != expected_version:
+                return False
+            cfg["last_sent_date"] = sent_date
+            conn.execute(
+                "UPDATE settings SET value = ?, updated_at = CURRENT_TIMESTAMP WHERE key = 'notify_config'",
+                (json.dumps(cfg, ensure_ascii=False),),
+            )
+            return True
 
     def delete_watchlist_target(self, fund_code: str) -> bool:
         with self.connect() as conn:

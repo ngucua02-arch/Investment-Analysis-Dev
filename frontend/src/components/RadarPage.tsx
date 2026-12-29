@@ -240,14 +240,14 @@ export function RadarPage({ theme, refreshTick, onNavigate }: Props) {
         <div className="overflow-x-auto mt-3">
           <table className="w-full text-left border-collapse">
             <thead>
-              <tr className="text-sm" style={{ color: 'var(--text-muted)', borderBottom: '1px solid var(--border-hairline)' }}>
-                <th className="py-2.5 pr-3 font-medium whitespace-nowrap">赛道与场内 ETF</th>
-                <th className="py-2.5 px-3 font-medium whitespace-nowrap">对应支付宝场外联接</th>
-                <th className="py-2.5 px-3 font-medium text-right whitespace-nowrap">今日 / 5日 / 20日</th>
-                <th className="py-2.5 px-3 font-medium text-right whitespace-nowrap">折算放量</th>
-                <th className="py-2.5 px-3 font-medium text-right whitespace-nowrap">3年水温</th>
-                <th className="py-2.5 px-3 font-medium whitespace-nowrap">主线标签</th>
-                <th className="py-2.5 pl-3 font-medium text-right whitespace-nowrap">跟踪</th>
+              <tr className="text-xs" style={{ color: 'var(--text-muted)', borderBottom: '1px solid var(--border-hairline)' }}>
+                <th className="py-2 pr-2 font-medium whitespace-nowrap">赛道与场内 ETF</th>
+                <th className="py-2 px-2 font-medium whitespace-nowrap">支付宝场外代码</th>
+                <th className="py-2 px-2 font-medium text-right whitespace-nowrap">今日 / 5日 / 20日</th>
+                <th className="py-2 px-2 font-medium text-right whitespace-nowrap">预计量比</th>
+                <th className="py-2 px-2 font-medium text-right whitespace-nowrap">3年水温</th>
+                <th className="py-2 px-2 font-medium whitespace-nowrap">主线标签</th>
+                <th className="py-2 pl-2 font-medium text-right whitespace-nowrap">蹲坑</th>
               </tr>
             </thead>
             <tbody>
@@ -255,20 +255,22 @@ export function RadarPage({ theme, refreshTick, onNavigate }: Props) {
                 const c = signalToneColors(row.tone)
                 const isAdded = addedCodes[row.alipay_code]
                 return (
-                  <tr key={row.etf_code} className="table-row text-sm">
-                    <td className="py-2.5 pr-3 whitespace-nowrap">
-                      <div className="font-medium">{row.sector}</div>
-                      <div className="num text-xs" style={{ color: 'var(--text-muted)' }}>
+                  <tr key={row.etf_code} className="table-row text-xs">
+                    <td className="py-2 pr-2">
+                      <div className="font-medium text-sm whitespace-nowrap">{row.sector}</div>
+                      <div className="num text-[11px] whitespace-nowrap" style={{ color: 'var(--text-muted)' }}>
                         {row.etf_code} {row.name}
                       </div>
                     </td>
-                    <td className="py-2.5 px-3 whitespace-nowrap">
-                      <div className="text-xs font-medium">{row.alipay_name}</div>
-                      <div className="num text-xs" style={{ color: 'var(--accent)' }}>
-                        支付宝代码 {row.alipay_code}
+                    <td className="py-2 px-2">
+                      <div className="font-medium truncate max-w-[170px]" title={row.alipay_name}>
+                        {row.alipay_name}
+                      </div>
+                      <div className="num text-[11px]" style={{ color: 'var(--accent)' }}>
+                        {row.alipay_code}
                       </div>
                     </td>
-                    <td className="py-2.5 px-3 text-right num whitespace-nowrap text-xs">
+                    <td className="py-2 px-2 text-right num whitespace-nowrap">
                       <span style={{ color: toneColor(row.change_1d_pct), fontWeight: 600 }}>
                         {fmtPct(row.change_1d_pct)}
                       </span>
@@ -278,32 +280,32 @@ export function RadarPage({ theme, refreshTick, onNavigate }: Props) {
                       <span style={{ color: toneColor(row.return_20d_pct) }}>{fmtPct(row.return_20d_pct)}</span>
                     </td>
                     <td
-                      className="py-2.5 px-3 text-right num font-semibold whitespace-nowrap"
+                      className="py-2 px-2 text-right num font-semibold whitespace-nowrap text-sm"
                       style={{ color: row.volume_ratio >= 1.4 ? 'var(--accent)' : 'var(--text-primary)' }}
                     >
                       {row.volume_ratio}x
                     </td>
-                    <td className="py-2.5 px-3 text-right num whitespace-nowrap">
+                    <td className="py-2 px-2 text-right num whitespace-nowrap text-sm">
                       {row.temperature !== null ? `${row.temperature}°` : '待同步'}
                     </td>
-                    <td className="py-2.5 px-3 whitespace-nowrap">
+                    <td className="py-2 px-2 whitespace-nowrap">
                       <span
-                        className="px-2 py-0.5 rounded text-xs font-medium"
+                        className="px-2 py-0.5 rounded text-[11px] font-medium"
                         style={{ color: c.fg, backgroundColor: c.bg }}
                       >
                         {row.tag}
                       </span>
                     </td>
-                    <td className="py-2.5 pl-3 text-right whitespace-nowrap">
+                    <td className="py-2 pl-2 text-right whitespace-nowrap">
                       {isAdded ? (
                         <button
                           type="button"
                           onClick={() => onNavigate('watchlist')}
-                          className="btn-secondary px-2.5 py-1 text-xs inline-flex items-center gap-1"
+                          className="btn-secondary px-2 py-1 text-xs inline-flex items-center gap-1"
                           style={{ color: 'var(--accent)' }}
                         >
-                          <Check size={12} />
-                          已加蹲坑
+                          <Check size={11} />
+                          已加
                         </button>
                       ) : (
                         <button

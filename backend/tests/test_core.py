@@ -719,3 +719,118 @@ def test_v4_auto_nav_sync_premarket_guard_and_strict_diagnosis(tmp_path: Path) -
     # 008281 bought 2026-12-26 (<7 days from 2026-12-28) MUST be flagged with 7d fee risk!
     h_008281 = next(h for h in snap_tech["holdings"] if h["fund_code"] == "008281")
     assert h_008281["has_7d_fee_risk"] is True
+
+
+def test_v5_cost_nav_recovery_ocr_backtest_and_notify(tmp_path: Path) -> None:
+    """V5 tests: Alipay shares+cost_nav exact entry/edit, OCR self-healing, recovery clinic, 3Y backtest & webhook config."""
+    from backend.app.services.notifier import format_today_plan_message
+    from backend.app.services.screenshot_ocr import parse_alipay_ocr_lines
+
+    # 1. OCR parser on real Windows OCR output of Alipay 021533 screenshot (including '乙 064.82' self-healing!)
+    sample_lines = [
+        "天 弘 半 导 体 材 料 设 备 指 数 C",
+        "021533 中 高 风 险",
+        "金 额 （ 元 ）",
+        "4 ， 845 ． 51",
+        "持 有 收 益 率 O",
+        "一 10 ． 84 ％",
+        "昨 日 收 益 （ 元 ） O",
+        "一 1 2 ． 1 8",
+        "持 有 收 益 （ 元 ） O",
+        "一 588 · 81",
+        "持 仓 成 本 价",
+        "2 ． 6319",
+        "持 有 份 额",
+        "乙 064 ． 82",
+        "基 金 净 值 2 ． 3467 （ 1 2 一 28 ）",
+    ]
+    parsed = parse_alipay_ocr_lines(sample_lines)
+    assert parsed["fund_code"] == "021533"
+    assert abs(parsed["current_amount"] - 4845.51) < 0.01
+    assert abs(parsed["profit_amount"] - (-588.81)) < 0.01
+    assert abs(parsed["cost_amount"] - 5434.32) < 0.01
+    assert abs(parsed["cost_nav"] - 2.6319) < 0.0001
+    assert abs(parsed["shares"] - 2064.82) < 0.02
+    assert parsed["nav_date"] == "12-28"
+
+    # 2. Precise shares + cost_nav holding entry & PATCH editing + recovery clinic
+    test_db = Database(tmp_path / "v5.db")
+    mock = MockMarketService()
+    mock.nav_overrides = {"021533": {"fund_code": "021533", "nav_price": 2.3467, "nav_date": "2026-12-28", "daily_change_pct": -0.25}}
+    app = create_app(database=test_db, market=mock)  # type: ignore[arg-type]
+    client = TestClient(app)
+    client.post("/api/demo/clear")
+
+    r_add = client.post(
+        "/api/holdings",
+        json={"fund_code": "021533", "shares": 2064.82, "cost_nav": 2.6319, "current_amount": 4845.51, "target_weight": 15},
+    )
+    assert r_add.status_code == 200
+    h = r_add.json()["holding"]
+    assert abs(h["cost_amount"] - 5434.40) < 0.05
+    assert abs(h["cost_nav"] - 2.6319) < 0.0001
+    assert abs(h["shares"] - 2064.82) < 0.01
+
+    # PATCH cost_nav updates cost_amount cleanly without wiping shares
+    r_patch = client.patch(
+        "/api/holdings/021533",
+        json={"cost_nav": 2.50, "expected_version": h["version"]},
+    )
+    assert r_patch.status_code == 200
+    hp = r_patch.json()["holding"]
+    assert abs(hp["shares"] - 2064.82) < 0.01
+    assert abs(hp["cost_amount"] - round(2064.82 * 2.50, 2)) < 0.05
+
+    # Dashboard includes app_version 5.0.0 and recovery_plan for underwater 021533
+    dash = client.get("/api/dashboard").json()
+    assert dash["app_version"] == "5.0.0"
+    rec = dash["recovery_plan"]
+    assert rec["losing_count"] == 1
+    assert rec["items"][0]["need_rise_pct"] > 5.0
+    assert len(rec["items"][0]["simulations"]) == 3
+
+    # 3. 3-year strategy backtest endpoint
+    r_bt = client.get("/api/backtest")
+    assert r_bt.status_code == 200
+    bt = r_bt.json()
+    assert bt["available"] is True
+    assert len(bt["strategies"]) == 3
+    assert len(bt["curve"]) >= 5
+
+    # 4. Webhook notify config validation, atomic version guard & message formatting
+    assert client.put("/api/notify/config", json={"enabled": True, "channel": "feishu", "webhook_url": "ftp://bad", "push_time": "14:35"}).status_code == 400
+    r_nc1 = client.put("/api/notify/config", json={"enabled": True, "channel": "feishu", "webhook_url": "https://open.feishu.cn/open-apis/bot/v2/hook/demo-token-123456", "push_time": "14:35"})
+    assert r_nc1.status_code == 200
+    ver1 = r_nc1.json()["version"]
+    # Simulate newer config saved concurrently -> stale version mark_notify_sent_if_version MUST fail & never clobber new URL
+    r_nc2 = client.put("/api/notify/config", json={"enabled": False, "channel": "feishu", "webhook_url": "https://open.feishu.cn/open-apis/bot/v2/hook/new-token-999999", "push_time": "14:40"})
+    assert r_nc2.status_code == 200 and r_nc2.json()["version"] == ver1 + 1
+    assert test_db.mark_notify_sent_if_version(ver1, "2026-12-29") is False
+    nc_latest = test_db.get_setting("notify_config", {})
+    assert nc_latest["enabled"] is False and "new-token-999999" in nc_latest["webhook_url"]
+
+    nc = client.get("/api/notify/config").json()["config"]
+    assert nc["has_webhook"] is True and "****" in nc["webhook_masked"]
+    title, body = format_today_plan_message(dash)
+    assert "14:35" in title and "亏损回本提醒" in body
+
+    # 5. Regression tests for Codex V5 P0-1, P0-2 & Round-2 P0s:
+    # empty OR single-sided partial payload MUST NOT wipe existing holding's cost/value
+    assert client.post("/api/holdings", json={"fund_code": "021533"}).status_code == 400
+    assert client.post("/api/holdings", json={"fund_code": "021533", "current_amount": 180}).status_code == 400
+    h_still = test_db.get_holding("021533")
+    assert h_still is not None and h_still["current_amount"] > 4000 and h_still["cost_amount"] > 4000
+
+    # Stale expected_version on manual notify test/send MUST return 409 Conflict!
+    assert client.post("/api/notify/test", json={"expected_version": ver1}).status_code == 409
+    assert client.post("/api/notify/send-now", json={"expected_version": ver1}).status_code == 409
+
+    mock.nav_overrides = {}  # simulate official NAV failure
+    r_zero_val = client.post("/api/holdings", json={"fund_code": "110020", "shares": 100, "cost_nav": 2.0})
+    assert r_zero_val.status_code == 400
+
+    # Backtest honors 100 yuan budget & 5% stop_profit (P1-1)
+    r_bt_small = client.get("/api/backtest?budget=100&stop_profit_pct=5")
+    assert r_bt_small.status_code == 200
+    assert r_bt_small.json()["monthly_budget"] == 100.0
+    assert r_bt_small.json()["stop_profit_pct"] == 5.0

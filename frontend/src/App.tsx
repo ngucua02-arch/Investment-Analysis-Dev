@@ -110,8 +110,16 @@ export function App() {
               <Compass size={17} />
             </div>
             <div>
-              <div className="text-base font-semibold tracking-tight leading-tight">复利罗盘</div>
-              <div className="text-xs" style={{ color: 'var(--text-muted)' }}>
+              <div className="flex items-center gap-1.5">
+                <span className="text-base font-semibold tracking-tight leading-tight">复利罗盘</span>
+                <span
+                  className="num px-1.5 py-0.5 rounded text-[11px] font-semibold leading-none"
+                  style={{ backgroundColor: 'var(--accent-soft)', color: 'var(--accent)' }}
+                >
+                  v{(dashboard?.app_version || '5.0.0').slice(0, 3)}
+                </span>
+              </div>
+              <div className="text-xs mt-0.5" style={{ color: 'var(--text-muted)' }}>
                 支付宝场外 ETF 桌面端
               </div>
             </div>
@@ -166,6 +174,7 @@ export function App() {
           className="pt-4 px-2 text-xs space-y-1"
           style={{ borderTop: '1px solid var(--border-hairline)', color: 'var(--text-muted)' }}
         >
+          <div className="num font-medium">版本 v{dashboard?.app_version || '5.0.0'}</div>
           <div>全本地 SQLite 私有存储</div>
           {freshness && <div className="num">历史截至 {freshness.latest_history_date}</div>}
         </div>
@@ -190,9 +199,17 @@ export function App() {
                 <Compass size={15} />
               </div>
               <div className="min-w-0">
-                <h1 className="text-lg font-semibold tracking-tight m-0 truncate">
-                  {currentNav.label}
-                </h1>
+                <div className="flex items-center gap-2">
+                  <h1 className="text-lg font-semibold tracking-tight m-0 truncate">
+                    {currentNav.label}
+                  </h1>
+                  <span
+                    className="lg:hidden num px-1.5 py-0.5 rounded text-[11px] font-semibold"
+                    style={{ backgroundColor: 'var(--accent-soft)', color: 'var(--accent)' }}
+                  >
+                    v{(dashboard?.app_version || '5.0.0').slice(0, 3)}
+                  </span>
+                </div>
                 <div className="text-xs truncate" style={{ color: 'var(--text-muted)' }}>
                   {dashboard?.trading_window.title || currentNav.subtitle}
                 </div>

@@ -12,9 +12,20 @@ import {
   Eye,
   Undo2,
   RefreshCw,
+  ImageUp,
+  LineChart,
+  Calculator,
 } from 'lucide-react'
-import { api, fmtMoney, fmtPct, toneColor } from '../api'
-import type { CatalogItem, DashboardData, EnrichedHolding, HoldingDetail, PlanConfig, ThemeMode } from '../types'
+import { api, fmtMoney, fmtPct, signalToneColors, toneColor } from '../api'
+import type {
+  BacktestResult,
+  CatalogItem,
+  DashboardData,
+  EnrichedHolding,
+  HoldingDetail,
+  PlanConfig,
+  ThemeMode,
+} from '../types'
 import { EChartBox } from './EChartBox'
 import { HelpTip } from './HelpTip'
 
@@ -33,28 +44,41 @@ export function PlanPortfolioPage({ data, theme, onReload }: Props) {
     Record<string, { name: string; desc: string; weights: Record<string, number> }>
   >({})
   const [selectedFund, setSelectedFund] = useState<CatalogItem | null>(null)
-  const [inputMode, setInputMode] = useState<'profit' | 'cost'>('profit')
-  const [costAmount, setCostAmount] = useState('10000')
-  const [currentAmount, setCurrentAmount] = useState('10500')
-  const [profitAmount, setProfitAmount] = useState('500')
+  const [inputMode, setInputMode] = useState<'shares' | 'profit' | 'cost'>('shares')
+  const [sharesInput, setSharesInput] = useState('')
+  const [costNavInput, setCostNavInput] = useState('')
+  const [ocrExactCost, setOcrExactCost] = useState<number | null>(null)
+  const [costAmount, setCostAmount] = useState('')
+  const [currentAmount, setCurrentAmount] = useState('')
+  const [profitAmount, setProfitAmount] = useState('')
   const [targetWeight, setTargetWeight] = useState('15')
   const [stopProfit, setStopProfit] = useState(String(data.plan_config.stop_profit_pct || 25))
   const [savingHolding, setSavingHolding] = useState(false)
   const [syncingNav, setSyncingNav] = useState(false)
+  const [ocrLoading, setOcrLoading] = useState(false)
+  const [showRebalancePrompt, setShowRebalancePrompt] = useState(false)
   const [statusMsg, setStatusMsg] = useState('')
 
-  // Single-holding Panoramic Detail Drawer (NEW V3)
+  // Single-holding Panoramic Detail Drawer + Interactive Recovery Simulator (V5)
   const [detailCode, setDetailCode] = useState<string | null>(null)
   const [detailLoading, setDetailLoading] = useState(false)
   const [detailData, setDetailData] = useState<HoldingDetail | null>(null)
+  const [customAddAmt, setCustomAddAmt] = useState('2000')
 
-  // Inline Edit Modal state
+  // V5 Historical 3Y Strategy Backtest Sandbox
+  const [backtest, setBacktest] = useState<BacktestResult | null>(null)
+  const [backtestLoading, setBacktestLoading] = useState(false)
+
+  // Inline Edit Modal state (with precise shares & cost_nav!)
   const [editing, setEditing] = useState<EnrichedHolding | null>(null)
+  const [editInitialCostNav, setEditInitialCostNav] = useState('')
   const [editForm, setEditForm] = useState({
     fund_name: '',
     category: 'A股宽基',
     share_class: 'A',
     etf_code: '',
+    shares: '',
+    cost_nav: '',
     cost_amount: '0',
     current_amount: '0',
     target_weight: '15',
@@ -102,11 +126,21 @@ export function PlanPortfolioPage({ data, theme, onReload }: Props) {
   const openEditModal = (h: EnrichedHolding) => {
     setTxFundCode('')
     setEditing(h)
+    const derivedCostNav =
+      h.cost_nav && h.cost_nav > 0
+        ? h.cost_nav
+        : h.shares > 0 && h.cost_amount > 0
+          ? Number((h.cost_amount / h.shares).toFixed(4))
+          : 0
+    const initCostNavStr = derivedCostNav > 0 ? String(derivedCostNav) : ''
+    setEditInitialCostNav(initCostNavStr)
     setEditForm({
       fund_name: h.fund_name,
       category: h.category,
       share_class: h.share_class,
       etf_code: h.etf_code || '',
+      shares: h.shares > 0 ? String(h.shares) : '',
+      cost_nav: initCostNavStr,
       cost_amount: String(h.cost_amount),
       current_amount: String(h.current_amount),
       target_weight: String(h.target_weight),
@@ -124,13 +158,27 @@ export function PlanPortfolioPage({ data, theme, onReload }: Props) {
       if (editForm.category !== editing.category) diff.category = editForm.category
       if (editForm.share_class !== editing.share_class) diff.share_class = editForm.share_class
       if (editForm.etf_code.trim() !== (editing.etf_code || '')) diff.etf_code = editForm.etf_code.trim()
+      const shNum = Number(editForm.shares)
+      const cnNum = Number(editForm.cost_nav)
+      if (editForm.shares.trim() !== '' && Number.isFinite(shNum) && shNum >= 0 && shNum !== editing.shares) {
+        diff.shares = shNum
+      }
+      // Only send cost_nav if the user actually edited the cost_nav field from its initial value!
+      if (
+        editForm.cost_nav.trim() !== '' &&
+        editForm.cost_nav.trim() !== editInitialCostNav &&
+        Number.isFinite(cnNum) &&
+        cnNum >= 0
+      ) {
+        diff.cost_nav = cnNum
+      }
       if (Number(editForm.cost_amount) !== editing.cost_amount) diff.cost_amount = Number(editForm.cost_amount) || 0
       if (Number(editForm.current_amount) !== editing.current_amount) diff.current_amount = Number(editForm.current_amount) || 0
       if (Number(editForm.target_weight) !== editing.target_weight) diff.target_weight = Number(editForm.target_weight) || 0
       if (Number(editForm.stop_profit_pct) !== editing.stop_profit_pct) diff.stop_profit_pct = Number(editForm.stop_profit_pct) || 25
 
       await api.patchHolding(editing.fund_code, diff)
-      setStatusMsg(`已更新 ${editing.fund_code} 的持仓与关联 ETF 设置`)
+      setStatusMsg(`已更新 ${editing.fund_code} 的持仓份额、成本价与关联设置`)
       setEditing(null)
       onReload(true)
       if (detailCode === editing.fund_code) loadDetail(editing.fund_code)
@@ -142,6 +190,56 @@ export function PlanPortfolioPage({ data, theme, onReload }: Props) {
     }
   }
 
+  const handleUploadScreenshot = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0]
+    e.target.value = ''
+    if (!file) return
+    setOcrLoading(true)
+    setStatusMsg('正在用本机 Windows 中文 OCR 识别支付宝截图...')
+    try {
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader()
+        reader.onload = () => resolve(String(reader.result || ''))
+        reader.onerror = () => reject(new Error('读取图片失败'))
+        reader.readAsDataURL(file)
+      })
+      const res = await api.parseScreenshot(dataUrl)
+      const p = res.parsed
+      if (res.resolved) {
+        setSelectedFund(res.resolved)
+        setSearchQuery(`${res.resolved.fund_code} ${res.resolved.fund_name}`)
+      } else if (p.fund_code) {
+        setSearchQuery(p.fund_code)
+      }
+      if (p.shares !== null) setSharesInput(String(p.shares))
+      if (p.cost_nav !== null) setCostNavInput(String(p.cost_nav))
+      if (p.current_amount !== null) setCurrentAmount(String(p.current_amount))
+      if (p.profit_amount !== null) setProfitAmount(String(p.profit_amount))
+      if (p.cost_amount !== null) {
+        setCostAmount(String(p.cost_amount))
+        // Preserve exact OCR cost_amount (= current_amount - profit_amount) so 4-decimal cost_nav rounding doesn't drift!
+        setOcrExactCost(p.cost_amount)
+      } else {
+        setOcrExactCost(null)
+      }
+      if (p.shares !== null && p.cost_nav !== null) {
+        setInputMode('shares')
+      } else if (p.current_amount !== null && p.profit_amount !== null) {
+        setInputMode('profit')
+      }
+      const notes = p.reconciled_notes?.length ? `（${p.reconciled_notes.join('；')}）` : ''
+      setStatusMsg(
+        p.fund_code
+          ? `截图识别成功！已自动填入 ${p.fund_code} 的份额/成本价/市值${notes}，核对无误后点击「保存持仓」即可。`
+          : '已识别截图中的金额与净值，请先在上方搜索框选定对应 6 位基金代码后保存。',
+      )
+    } catch (err) {
+      setStatusMsg(`截图识别失败：${String(err)}`)
+    } finally {
+      setOcrLoading(false)
+    }
+  }
+
   const handleSaveHolding = async (e: React.FormEvent) => {
     e.preventDefault()
     const code = selectedFund?.fund_code || searchQuery.trim().slice(0, 6)
@@ -149,13 +247,32 @@ export function PlanPortfolioPage({ data, theme, onReload }: Props) {
       setStatusMsg('请输入或从下拉列表中选择正确的 6 位支付宝基金代码')
       return
     }
+    const shVal = Number(sharesInput) || 0
+    const cnVal = Number(costNavInput) || 0
+    const currNum = Number(currentAmount) || 0
+    let derivedCost = 0
+    if (inputMode === 'shares') {
+      if (shVal <= 0 || cnVal <= 0) {
+        setStatusMsg('请填写正确的支付宝「持有份额」与「持仓成本价」')
+        return
+      }
+      derivedCost = ocrExactCost !== null ? ocrExactCost : Number((shVal * cnVal).toFixed(2))
+    } else if (inputMode === 'profit') {
+      if (currNum <= 0) {
+        setStatusMsg('请填写支付宝「持有金额」')
+        return
+      }
+      derivedCost = Math.max(0, Number((currNum - (Number(profitAmount) || 0)).toFixed(2)))
+    } else {
+      derivedCost = Number(costAmount) || 0
+      if (currNum <= 0 && derivedCost <= 0) {
+        setStatusMsg('请填写投入成本与当前市值')
+        return
+      }
+    }
+
     setSavingHolding(true)
     setStatusMsg('')
-    const currNum = Number(currentAmount) || 0
-    const derivedCost =
-      inputMode === 'profit'
-        ? Math.max(0, Number((currNum - (Number(profitAmount) || 0)).toFixed(2)))
-        : Number(costAmount) || 0
     try {
       await api.upsertHolding({
         fund_code: code,
@@ -170,17 +287,36 @@ export function PlanPortfolioPage({ data, theme, onReload }: Props) {
         is_qdii: selectedFund?.is_qdii,
         cost_amount: derivedCost,
         current_amount: currNum,
+        shares: inputMode === 'shares' ? shVal : 0,
+        cost_nav: inputMode === 'shares' ? cnVal : 0,
         target_weight: Number(targetWeight) || 15,
         stop_profit_pct: Number(stopProfit) || 25,
       })
-      setStatusMsg(`已保存持仓 ${code}（投入成本 ¥${derivedCost.toLocaleString()}），并自动锚定最新官方净值...`)
+      setStatusMsg(`已精准保存持仓 ${code}（投入成本 ¥${derivedCost.toLocaleString()}），已同步最新官方净值与亏损回本测算。`)
       setSelectedFund(null)
       setSearchQuery('')
+      setSharesInput('')
+      setCostNavInput('')
+      setOcrExactCost(null)
+      setCurrentAmount('')
+      setProfitAmount('')
+      setCostAmount('')
+      setShowRebalancePrompt(true)
       onReload(true)
     } catch (err) {
       setStatusMsg(`保存失败：${String(err)}`)
     } finally {
       setSavingHolding(false)
+    }
+  }
+
+  const handleRunBacktest = async () => {
+    setBacktestLoading(true)
+    try {
+      const res = await api.getBacktest(planForm.dca_budget, planForm.stop_profit_pct)
+      setBacktest(res)
+    } finally {
+      setBacktestLoading(false)
     }
   }
 
@@ -374,40 +510,123 @@ export function PlanPortfolioPage({ data, theme, onReload }: Props) {
     }
   }, [data.correlation, isDark])
 
+  const backtestChartOption: EChartsOption = useMemo(() => {
+    const pts = backtest?.curve || []
+    const textColor = isDark ? '#aeb8c7' : '#4a5565'
+    const gridBorder = isDark ? 'rgba(235,240,248,0.08)' : 'rgba(18,24,32,0.08)'
+    return {
+      tooltip: {
+        trigger: 'axis',
+        backgroundColor: isDark ? '#181f2a' : '#ffffff',
+        borderColor: gridBorder,
+        textStyle: { color: isDark ? '#edf1f7' : '#121820', fontSize: 12 },
+        valueFormatter: (v) => `${Number(v) >= 0 ? '+' : ''}${v}%`,
+      },
+      legend: { top: 0, right: 0, textStyle: { color: textColor, fontSize: 12 } },
+      grid: { left: 10, right: 20, top: 34, bottom: 24, containLabel: true },
+      xAxis: {
+        type: 'category',
+        data: pts.map((p) => p.date),
+        axisLine: { lineStyle: { color: gridBorder } },
+        axisLabel: { color: textColor, fontSize: 11 },
+      },
+      yAxis: {
+        type: 'value',
+        splitLine: { lineStyle: { color: gridBorder, type: 'dashed' } },
+        axisLabel: { color: textColor, fontSize: 11, formatter: '{value}%' },
+      },
+      series: [
+        {
+          name: '普通定期定投',
+          type: 'line',
+          showSymbol: false,
+          lineStyle: { width: 1.8, type: 'dashed', color: isDark ? '#94a3b8' : '#64748b' },
+          data: pts.map((p) => p.plain_ret_pct),
+        },
+        {
+          name: '3年水温加权定投',
+          type: 'line',
+          showSymbol: false,
+          lineStyle: { width: 2.2, color: isDark ? '#629fd4' : '#255d8f' },
+          data: pts.map((p) => p.temp_ret_pct),
+        },
+        {
+          name: '水温定投 + 达标止盈',
+          type: 'line',
+          showSymbol: false,
+          lineStyle: { width: 2.5, color: isDark ? '#cfa968' : '#0f5c45' },
+          data: pts.map((p) => p.rebal_ret_pct),
+        },
+      ],
+    }
+  }, [backtest, isDark])
+
   return (
     <div className="space-y-6">
       {statusMsg && (
         <div
-          className="surface-panel px-4 py-3 text-sm flex items-center gap-2"
+          className="surface-panel px-4 py-3 text-sm flex flex-wrap items-center justify-between gap-2"
           style={{ borderLeft: '3px solid var(--accent)', color: 'var(--text-primary)' }}
         >
-          <CheckCircle2 size={15} style={{ color: 'var(--accent)' }} />
-          <span>{statusMsg}</span>
-        </div>
-      )}
-
-      {/* Section 1: Add Alipay Holding with Instant Mapping Preview */}
-      <section className="surface-panel p-6">
-        <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
-          <div>
-            <h2 className="text-base font-semibold m-0">30 秒录入支付宝场外基金（覆盖全市场 2 万+ 公募基金）</h2>
-            <p className="text-xs mt-1 mb-0" style={{ color: 'var(--text-secondary)' }}>
-              输入任意 6 位基金代码或名称，选中后立即预览系统识别的官方名称与对应场内 ETF，确认无误再保存。
-            </p>
+          <div className="flex items-center gap-2">
+            <CheckCircle2 size={15} style={{ color: 'var(--accent)' }} />
+            <span>{statusMsg}</span>
           </div>
-          {data.holdings.length === 0 && (
+          {showRebalancePrompt && data.holdings.length >= 2 && (
             <button
               type="button"
               onClick={async () => {
-                await api.loadDemo()
-                onReload(true)
+                await api.applyRiskProfile(data.plan_config.risk_profile || 'balanced')
+                setShowRebalancePrompt(false)
+                setStatusMsg('已按当前风险画像自动分配全部持仓的目标占比与止盈线')
+                onReload(false)
               }}
-              className="btn-secondary px-3 py-1.5 text-xs inline-flex items-center gap-1.5"
+              className="btn-secondary px-3 py-1 text-xs"
             >
-              <RotateCcw size={13} />
-              恢复新手示例组合
+              一键按风险画像分配目标占比
             </button>
           )}
+        </div>
+      )}
+
+      {/* Section 1: Add Alipay Holding with Screenshot OCR + Precise Shares/CostNav */}
+      <section className="surface-panel p-6">
+        <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
+          <div>
+            <h2 className="text-base font-semibold m-0">精准录入支付宝场外基金（支持截图一键识别 · 覆盖 2 万+ 基金）</h2>
+            <p className="text-xs mt-1 mb-0" style={{ color: 'var(--text-secondary)' }}>
+              可直接上传支付宝「资产详情」截图免手输，或照抄支付宝的「持有份额 + 持仓成本价」精确到分。
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <label
+              className="btn-secondary px-3 py-1.5 text-xs inline-flex items-center gap-1.5 cursor-pointer"
+              style={{ borderColor: 'var(--accent)', color: 'var(--accent)' }}
+            >
+              <ImageUp size={13} />
+              {ocrLoading ? '正在识别截图...' : '上传支付宝截图一键识别'}
+              <input
+                type="file"
+                accept="image/png,image/jpeg,image/webp"
+                onChange={handleUploadScreenshot}
+                disabled={ocrLoading}
+                className="hidden"
+              />
+            </label>
+            {data.holdings.length === 0 && (
+              <button
+                type="button"
+                onClick={async () => {
+                  await api.loadDemo()
+                  onReload(true)
+                }}
+                className="btn-secondary px-3 py-1.5 text-xs inline-flex items-center gap-1.5"
+              >
+                <RotateCcw size={13} />
+                恢复新手示例组合
+              </button>
+            )}
+          </div>
         </div>
 
         <form onSubmit={handleSaveHolding} className="space-y-4">
@@ -485,7 +704,18 @@ export function PlanPortfolioPage({ data, theme, onReload }: Props) {
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-            <div className="inline-flex rounded-lg p-0.5" style={{ backgroundColor: 'var(--bg-subtle)' }}>
+            <div className="inline-flex flex-wrap rounded-lg p-0.5 gap-0.5" style={{ backgroundColor: 'var(--bg-subtle)' }}>
+              <button
+                type="button"
+                onClick={() => setInputMode('shares')}
+                className="px-2.5 py-1 rounded-md border-0 cursor-pointer font-medium"
+                style={{
+                  backgroundColor: inputMode === 'shares' ? 'var(--bg-surface)' : 'transparent',
+                  color: inputMode === 'shares' ? 'var(--accent)' : 'var(--text-secondary)',
+                }}
+              >
+                填「持有份额 + 持仓成本价」（最精准·匹配支付宝详情）
+              </button>
               <button
                 type="button"
                 onClick={() => setInputMode('profit')}
@@ -495,7 +725,7 @@ export function PlanPortfolioPage({ data, theme, onReload }: Props) {
                   color: inputMode === 'profit' ? 'var(--accent)' : 'var(--text-secondary)',
                 }}
               >
-                按支付宝界面填「持有金额 + 持有收益」（推荐小白）
+                填「持有金额 + 持有收益」
               </button>
               <button
                 type="button"
@@ -506,58 +736,134 @@ export function PlanPortfolioPage({ data, theme, onReload }: Props) {
                   color: inputMode === 'cost' ? 'var(--accent)' : 'var(--text-secondary)',
                 }}
               >
-                直接填投入成本
+                填投入成本 + 市值
               </button>
             </div>
-            {inputMode === 'profit' && (
+            {inputMode === 'shares' && (Number(sharesInput) || 0) > 0 && (Number(costNavInput) || 0) > 0 && (
+              <span className="num" style={{ color: 'var(--text-muted)' }}>
+                精确投入成本：{fmtMoney((Number(sharesInput) || 0) * (Number(costNavInput) || 0))}
+              </span>
+            )}
+            {inputMode === 'profit' && (Number(currentAmount) || 0) > 0 && (
               <span className="num" style={{ color: 'var(--text-muted)' }}>
                 自动反算投入成本：{fmtMoney(Math.max(0, (Number(currentAmount) || 0) - (Number(profitAmount) || 0)))}
               </span>
             )}
           </div>
 
-          <div className="grid grid-cols-2 lg:grid-cols-5 gap-3 items-end">
-            <div>
-              <label className="block text-xs mb-1" style={{ color: 'var(--text-muted)' }}>
-                支付宝持有金额 (元)
-              </label>
-              <input
-                type="number"
-                step="0.01"
-                value={currentAmount}
-                onChange={(e) => setCurrentAmount(e.target.value)}
-                className="input-field w-full num"
-                required
-              />
-            </div>
-            {inputMode === 'profit' ? (
-              <div>
-                <label className="block text-xs mb-1" style={{ color: 'var(--text-muted)' }}>
-                  支付宝持有收益 (元，亏填负数)
-                </label>
-                <input
-                  type="number"
-                  step="0.01"
-                  value={profitAmount}
-                  onChange={(e) => setProfitAmount(e.target.value)}
-                  className="input-field w-full num"
-                  required
-                />
-              </div>
+          <div className="grid grid-cols-2 lg:grid-cols-6 gap-3 items-end">
+            {inputMode === 'shares' ? (
+              <>
+                <div>
+                  <label className="block text-xs mb-1" style={{ color: 'var(--text-muted)' }}>
+                    持有份额（照抄支付宝）
+                  </label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    value={sharesInput}
+                    onChange={(e) => {
+                      setSharesInput(e.target.value)
+                      setOcrExactCost(null)
+                    }}
+                    placeholder="如 2064.82"
+                    className="input-field w-full num"
+                    required
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs mb-1" style={{ color: 'var(--text-muted)' }}>
+                    持仓成本价（照抄支付宝）
+                  </label>
+                  <input
+                    type="number"
+                    step="0.0001"
+                    value={costNavInput}
+                    onChange={(e) => {
+                      setCostNavInput(e.target.value)
+                      setOcrExactCost(null)
+                    }}
+                    placeholder="如 2.6319"
+                    className="input-field w-full num"
+                    required
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs mb-1" style={{ color: 'var(--text-muted)' }}>
+                    持有金额（留空自动按净值算）
+                  </label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    value={currentAmount}
+                    onChange={(e) => setCurrentAmount(e.target.value)}
+                    placeholder="如 4845.51（可留空）"
+                    className="input-field w-full num"
+                  />
+                </div>
+              </>
+            ) : inputMode === 'profit' ? (
+              <>
+                <div className="lg:col-span-2">
+                  <label className="block text-xs mb-1" style={{ color: 'var(--text-muted)' }}>
+                    支付宝持有金额 (元)
+                  </label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    value={currentAmount}
+                    onChange={(e) => setCurrentAmount(e.target.value)}
+                    placeholder="如 4845.51"
+                    className="input-field w-full num"
+                    required
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs mb-1" style={{ color: 'var(--text-muted)' }}>
+                    持有收益 (元，亏填负数)
+                  </label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    value={profitAmount}
+                    onChange={(e) => setProfitAmount(e.target.value)}
+                    placeholder="如 -588.81"
+                    className="input-field w-full num"
+                    required
+                  />
+                </div>
+              </>
             ) : (
-              <div>
-                <label className="block text-xs mb-1" style={{ color: 'var(--text-muted)' }}>
-                  累计投入成本 (元)
-                </label>
-                <input
-                  type="number"
-                  step="0.01"
-                  value={costAmount}
-                  onChange={(e) => setCostAmount(e.target.value)}
-                  className="input-field w-full num"
-                  required
-                />
-              </div>
+              <>
+                <div className="lg:col-span-2">
+                  <label className="block text-xs mb-1" style={{ color: 'var(--text-muted)' }}>
+                    支付宝当前市值 (元)
+                  </label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    value={currentAmount}
+                    onChange={(e) => setCurrentAmount(e.target.value)}
+                    placeholder="如 4845.51"
+                    className="input-field w-full num"
+                    required
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs mb-1" style={{ color: 'var(--text-muted)' }}>
+                    累计投入成本 (元)
+                  </label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    value={costAmount}
+                    onChange={(e) => setCostAmount(e.target.value)}
+                    placeholder="如 5434.32"
+                    className="input-field w-full num"
+                    required
+                  />
+                </div>
+              </>
             )}
             <div>
               <label className="block text-xs mb-1" style={{ color: 'var(--text-muted)' }}>
@@ -595,13 +901,13 @@ export function PlanPortfolioPage({ data, theme, onReload }: Props) {
         </form>
       </section>
 
-      {/* Section 2: Holdings Table + Panoramic Single-Holding Detail + Accounting */}
+      {/* Section 2: Holdings Table (Compact 1440px-friendly) + Panoramic Detail + Recovery Simulator */}
       <section className="surface-panel p-6">
         <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
           <div>
             <h2 className="text-base font-semibold m-0">当前支付宝持仓清单（{data.holdings.length} 只）</h2>
             <p className="text-xs mt-1 mb-0" style={{ color: 'var(--text-muted)' }}>
-              真实持仓会自动按公募每日官方净值滚算最新市值，平时无需反复去支付宝抄数。
+              真实持仓会自动按公募每日官方净值滚算最新市值；亏损基金点「全景」可用补仓回本测算器。
             </p>
           </div>
           <button
@@ -618,16 +924,16 @@ export function PlanPortfolioPage({ data, theme, onReload }: Props) {
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse">
             <thead>
-              <tr className="text-sm" style={{ color: 'var(--text-muted)', borderBottom: '1px solid var(--border-hairline)' }}>
-                <th className="py-2.5 pr-3 font-medium whitespace-nowrap">基金与底层映射</th>
-                <th className="py-2.5 px-3 font-medium text-right whitespace-nowrap">市值 / 成本</th>
-                <th className="py-2.5 px-3 font-medium text-right whitespace-nowrap">累计盈亏 / 实际年化</th>
-                <th className="py-2.5 px-3 font-medium text-right whitespace-nowrap">占比 / 目标</th>
-                <th className="py-2.5 px-3 font-medium text-right whitespace-nowrap">
-                  波动率建议占比
+              <tr className="text-xs" style={{ color: 'var(--text-muted)', borderBottom: '1px solid var(--border-hairline)' }}>
+                <th className="py-2 pr-2 font-medium whitespace-nowrap">基金与底层映射</th>
+                <th className="py-2 px-2 font-medium text-right whitespace-nowrap">市值 / 成本与净值</th>
+                <th className="py-2 px-2 font-medium text-right whitespace-nowrap">盈亏 / 实际年化</th>
+                <th className="py-2 px-2 font-medium text-right whitespace-nowrap">占比 / 目标</th>
+                <th className="py-2 px-2 font-medium text-right whitespace-nowrap">
+                  波动建议
                   <HelpTip text="按历史波动大小自动算出的稳健参考比例：波动小的压舱基金权重高，暴涨暴跌的行业基金权重低。" />
                 </th>
-                <th className="py-2.5 pl-3 font-medium text-right whitespace-nowrap">操作</th>
+                <th className="py-2 pl-2 font-medium text-right whitespace-nowrap">操作</th>
               </tr>
             </thead>
             <tbody>
@@ -635,72 +941,75 @@ export function PlanPortfolioPage({ data, theme, onReload }: Props) {
                 const rpW = data.correlation.risk_parity_weights[h.fund_code]
                 const isUnmapped = h.mapping_status === 'unmapped'
                 return (
-                  <tr key={h.fund_code} className="table-row text-sm">
-                    <td className="py-3 pr-3">
-                      <div className="font-medium flex flex-wrap items-center gap-1.5">
-                        <span>{h.fund_name}</span>
-                        <span className="text-xs" style={{ color: 'var(--text-muted)' }}>
-                          ({h.share_class}类)
+                  <tr key={h.fund_code} className="table-row text-xs">
+                    <td className="py-2.5 pr-2">
+                      <div className="font-medium text-sm flex flex-wrap items-center gap-1">
+                        <span className="truncate max-w-[200px]" title={h.fund_name}>
+                          {h.fund_name}
+                        </span>
+                        <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                          ({h.share_class})
                         </span>
                         {h.has_7d_fee_risk && (
                           <span
-                            className="text-xs px-1.5 py-0.5 rounded"
+                            className="text-[11px] px-1.5 py-0.5 rounded"
                             style={{ color: 'var(--warn)', backgroundColor: 'var(--warn-soft)' }}
                           >
-                            7天赎回费期
+                            7天费期
                           </span>
                         )}
                       </div>
-                      <div className="num text-xs mt-0.5" style={{ color: isUnmapped ? 'var(--warn)' : 'var(--text-muted)' }}>
+                      <div className="num text-[11px] mt-0.5" style={{ color: isUnmapped ? 'var(--warn)' : 'var(--text-muted)' }}>
                         {h.fund_code} · {h.category} →{' '}
                         {isUnmapped ? (
                           <span className="inline-flex items-center gap-1 font-medium">
                             <AlertTriangle size={11} />
-                            未关联场内 ETF（请点编辑绑定）
+                            未关联ETF
                           </span>
                         ) : (
-                          `场内 ${h.etf_code} (${h.etf_name})`
+                          `ETF ${h.etf_code}`
                         )}
                       </div>
                     </td>
-                    <td className="py-3 px-3 text-right num whitespace-nowrap">
-                      <div className="font-medium">{fmtMoney(h.current_amount)}</div>
-                      <div className="text-xs" style={{ color: 'var(--text-muted)' }}>
+                    <td className="py-2.5 px-2 text-right num whitespace-nowrap">
+                      <div className="font-medium text-sm">{fmtMoney(h.current_amount)}</div>
+                      <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
                         成本 {fmtMoney(h.cost_amount)}
+                        {h.cost_nav && h.cost_nav > 0 ? ` · 成本价 ${h.cost_nav}` : ''}
                         {h.nav_date ? ` · 净值 ${h.nav_date.slice(5)}` : ''}
                       </div>
                     </td>
-                    <td className="py-3 px-3 text-right num whitespace-nowrap">
-                      <div className="font-medium" style={{ color: toneColor(h.profit) }}>
+                    <td className="py-2.5 px-2 text-right num whitespace-nowrap">
+                      <div className="font-medium text-sm" style={{ color: toneColor(h.profit) }}>
                         {fmtMoney(h.profit, true)} ({fmtPct(h.profit_pct)})
                       </div>
-                      <div className="text-xs" style={{ color: 'var(--text-muted)' }}>
+                      <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
                         {h.xirr_pct !== null ? `年化 ${h.xirr_pct > 0 ? '+' : ''}${h.xirr_pct}%` : '待补流水'}
                       </div>
                     </td>
-                    <td className="py-3 px-3 text-right num whitespace-nowrap">
+                    <td className="py-2.5 px-2 text-right num whitespace-nowrap text-sm">
                       <span>{h.weight_pct}%</span>
                       <span style={{ color: 'var(--text-muted)' }}> / {h.target_weight}%</span>
                     </td>
-                    <td className="py-3 px-3 text-right num whitespace-nowrap" style={{ color: 'var(--text-secondary)' }}>
+                    <td className="py-2.5 px-2 text-right num whitespace-nowrap text-sm" style={{ color: 'var(--text-secondary)' }}>
                       {rpW !== undefined ? `${rpW}%` : '--'}
                     </td>
-                    <td className="py-3 pl-3 text-right whitespace-nowrap space-x-1.5">
+                    <td className="py-2.5 pl-2 text-right whitespace-nowrap space-x-1">
                       <button
                         type="button"
                         onClick={() => (detailCode === h.fund_code ? setDetailCode(null) : loadDetail(h.fund_code))}
-                        className="btn-secondary px-2.5 py-1 text-xs inline-flex items-center gap-1"
+                        className="btn-secondary px-2 py-1 text-xs inline-flex items-center gap-1"
                         style={detailCode === h.fund_code ? { borderColor: 'var(--accent)', color: 'var(--accent)' } : undefined}
                       >
-                        <Eye size={12} />
+                        <Eye size={11} />
                         全景
                       </button>
                       <button
                         type="button"
                         onClick={() => openEditModal(h)}
-                        className="btn-secondary px-2.5 py-1 text-xs inline-flex items-center gap-1"
+                        className="btn-secondary px-2 py-1 text-xs inline-flex items-center gap-1"
                       >
-                        <Pencil size={12} />
+                        <Pencil size={11} />
                         编辑
                       </button>
                       <button
@@ -709,7 +1018,7 @@ export function PlanPortfolioPage({ data, theme, onReload }: Props) {
                           setEditing(null)
                           setTxFundCode(txFundCode === h.fund_code ? '' : h.fund_code)
                         }}
-                        className="btn-secondary px-2.5 py-1 text-xs"
+                        className="btn-secondary px-2 py-1 text-xs"
                       >
                         记一笔
                       </button>
@@ -767,6 +1076,90 @@ export function PlanPortfolioPage({ data, theme, onReload }: Props) {
               </div>
             ) : detailData ? (
               <>
+                {/* V5 Interactive Recovery & Averaging-Down Calculator when underwater */}
+                {detailData.holding.profit < 0 && detailData.holding.current_amount > 0 && (() => {
+                  const dh = detailData.holding
+                  const recItem = data.recovery_plan?.items.find((r) => r.fund_code === dh.fund_code)
+                  const addAmt = Math.max(0, Number(customAddAmt) || 0)
+                  const baseRise = ((dh.cost_amount / dh.current_amount - 1) * 100)
+                  const newCost = dh.cost_amount + addAmt
+                  const newCurr = dh.current_amount + addAmt
+                  const newRise = ((newCost / newCurr - 1) * 100)
+                  const newLossPct = ((newCurr / newCost - 1) * 100)
+                  const effNav = dh.nav_price && dh.nav_price > 0 ? dh.nav_price : dh.shares > 0 ? dh.current_amount / dh.shares : 0
+                  const newCostNav = dh.shares > 0 && effNav > 0 ? newCost / (dh.shares + addAmt / effNav) : null
+                  const postW = (newCurr / Math.max(1, data.summary.total_amount + addAmt)) * 100
+                  const maxCap = data.plan_config.max_sector_weight_pct ?? 15
+                  const breachesCap = dh.category === '行业主题' && postW > maxCap
+                  const cTone = signalToneColors(recItem?.strategy_tone || 'caution')
+                  return (
+                    <div
+                      className="p-4 rounded-xl space-y-3"
+                      style={{ backgroundColor: 'var(--bg-surface)', border: `1px solid ${cTone.fg}44` }}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="text-sm font-semibold flex items-center gap-1.5">
+                          <Calculator size={15} style={{ color: cTone.fg }} />
+                          科学回本补仓测算器
+                          {recItem && (
+                            <span
+                              className="px-2 py-0.5 rounded text-xs font-semibold"
+                              style={{ color: cTone.fg, backgroundColor: cTone.bg }}
+                            >
+                              {recItem.strategy_tag}
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-2 text-xs">
+                          <span style={{ color: 'var(--text-muted)' }}>模拟补仓金额 (元)：</span>
+                          <input
+                            type="number"
+                            step="500"
+                            min="0"
+                            value={customAddAmt}
+                            onChange={(e) => setCustomAddAmt(e.target.value)}
+                            className="input-field w-28 py-1 text-xs num"
+                          />
+                        </div>
+                      </div>
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs num">
+                        <div className="surface-subtle px-3 py-2">
+                          <div style={{ color: 'var(--text-muted)' }}>死拿回本需涨</div>
+                          <div className="text-sm font-semibold mt-0.5" style={{ color: 'var(--up)' }}>
+                            +{baseRise.toFixed(2)}%
+                          </div>
+                        </div>
+                        <div className="surface-subtle px-3 py-2">
+                          <div style={{ color: 'var(--text-muted)' }}>补仓后回本仅需涨</div>
+                          <div className="text-sm font-semibold mt-0.5" style={{ color: 'var(--accent)' }}>
+                            +{newRise.toFixed(2)}%（少涨 {(baseRise - newRise).toFixed(2)}%）
+                          </div>
+                        </div>
+                        <div className="surface-subtle px-3 py-2">
+                          <div style={{ color: 'var(--text-muted)' }}>补仓后成本价 / 浮亏</div>
+                          <div className="text-sm font-semibold mt-0.5">
+                            {newCostNav ? newCostNav.toFixed(4) : '--'} / {newLossPct.toFixed(2)}%
+                          </div>
+                        </div>
+                        <div className="surface-subtle px-3 py-2">
+                          <div style={{ color: 'var(--text-muted)' }}>补仓后仓位占比</div>
+                          <div
+                            className="text-sm font-semibold mt-0.5"
+                            style={{ color: breachesCap ? 'var(--up)' : 'var(--text-primary)' }}
+                          >
+                            {postW.toFixed(1)}%{breachesCap ? `（超 ${maxCap}% 红线！）` : '（安全）'}
+                          </div>
+                        </div>
+                      </div>
+                      {recItem && (
+                        <p className="text-xs m-0 leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
+                          {recItem.advice}
+                        </p>
+                      )}
+                    </div>
+                  )
+                })()}
+
                 {detailData.price_series.length > 0 && (
                   <div>
                     <div className="text-xs mb-1.5" style={{ color: 'var(--text-muted)' }}>
@@ -955,6 +1348,52 @@ export function PlanPortfolioPage({ data, theme, onReload }: Props) {
                   value={editForm.etf_code}
                   onChange={(e) => setEditForm({ ...editForm, etf_code: e.target.value })}
                   placeholder="如 159516，留空标待确认"
+                  className="input-field w-full num"
+                />
+              </div>
+              <div>
+                <label className="block text-xs mb-1" style={{ color: 'var(--text-muted)' }}>
+                  持有份额（照抄支付宝）
+                </label>
+                <input
+                  type="number"
+                  step="0.01"
+                  value={editForm.shares}
+                  onChange={(e) => {
+                    const nextShares = e.target.value
+                    const sh = Number(nextShares)
+                    const cn = Number(editForm.cost_nav)
+                    const nav = editing?.nav_price || 0
+                    setEditForm({
+                      ...editForm,
+                      shares: nextShares,
+                      cost_amount: sh > 0 && cn > 0 ? (sh * cn).toFixed(2) : editForm.cost_amount,
+                      current_amount: sh > 0 && nav > 0 ? (sh * nav).toFixed(2) : editForm.current_amount,
+                    })
+                  }}
+                  placeholder="如 2064.82"
+                  className="input-field w-full num"
+                />
+              </div>
+              <div>
+                <label className="block text-xs mb-1" style={{ color: 'var(--text-muted)' }}>
+                  持仓成本价（照抄支付宝）
+                </label>
+                <input
+                  type="number"
+                  step="0.0001"
+                  value={editForm.cost_nav}
+                  onChange={(e) => {
+                    const nextCn = e.target.value
+                    const sh = Number(editForm.shares)
+                    const cn = Number(nextCn)
+                    setEditForm({
+                      ...editForm,
+                      cost_nav: nextCn,
+                      cost_amount: sh > 0 && cn > 0 ? (sh * cn).toFixed(2) : editForm.cost_amount,
+                    })
+                  }}
+                  placeholder="如 2.6319"
                   className="input-field w-full num"
                 />
               </div>
@@ -1214,6 +1653,71 @@ export function PlanPortfolioPage({ data, theme, onReload }: Props) {
             </div>
           )}
         </div>
+      </section>
+
+      {/* V5 Section 4: Near-3-Year Real Historical Strategy Backtest Sandbox */}
+      <section className="surface-panel p-6 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-base font-semibold m-0 flex items-center gap-2">
+              <LineChart size={17} style={{ color: 'var(--accent)' }} />
+              近 3 年历史策略回测验证（眼见为实：水温法到底管不管用？）
+            </h2>
+            <p className="text-xs mt-1 mb-0" style={{ color: 'var(--text-secondary)' }}>
+              用你当前持仓的真实近 3 年前复权日 K，无未来函数对比「普通无脑定投 vs 3年水温加权定投 vs 水温定投+达标止盈」。
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={handleRunBacktest}
+            disabled={backtestLoading}
+            className="btn-primary px-4 py-2 text-xs inline-flex items-center gap-1.5"
+          >
+            <LineChart size={13} />
+            {backtestLoading ? '正在跑 3 年真实历史回测...' : backtest ? '重新跑回测' : '一键运行 3 年历史回测'}
+          </button>
+        </div>
+
+        {backtest && !backtest.available && (
+          <div className="text-xs surface-subtle p-4" style={{ color: 'var(--text-secondary)' }}>
+            {backtest.reason}
+          </div>
+        )}
+
+        {backtest && backtest.available && (
+          <div className="space-y-4">
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+              {backtest.strategies.map((st) => (
+                <div
+                  key={st.key}
+                  className="surface-subtle p-4 space-y-1.5"
+                  style={st.key === 'rebal_dca' ? { border: '1px solid var(--accent)' } : undefined}
+                >
+                  <div className="text-xs font-semibold">{st.name}</div>
+                  <div className="num text-xl font-semibold" style={{ color: toneColor(st.total_return_pct) }}>
+                    {fmtPct(st.total_return_pct)}
+                  </div>
+                  <div className="num text-xs flex justify-between" style={{ color: 'var(--text-secondary)' }}>
+                    <span>投入 {fmtMoney(st.total_invested)}</span>
+                    <span>终值 {fmtMoney(st.final_value)}</span>
+                  </div>
+                  <div className="num text-xs flex justify-between" style={{ color: 'var(--text-muted)' }}>
+                    <span>最大回撤 {st.max_drawdown_pct}%</span>
+                    <span>留存现金 {fmtMoney(st.ending_cash)}</span>
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            <EChartBox option={backtestChartOption} height={260} />
+
+            {backtest.verdict && (
+              <p className="text-xs m-0 leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
+                {backtest.verdict}
+              </p>
+            )}
+          </div>
+        )}
       </section>
     </div>
   )

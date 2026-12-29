@@ -1,7 +1,14 @@
 import { useEffect, useState } from 'react'
-import { Sparkles, ShieldAlert, KeyRound, CheckCircle2, XCircle, SearchCheck } from 'lucide-react'
+import { Sparkles, ShieldAlert, KeyRound, CheckCircle2, XCircle, SearchCheck, BellRing, Send } from 'lucide-react'
 import { api, fmtPct } from '../api'
-import type { AIConfigView, AIPreset, DashboardData, SectorHotItem } from '../types'
+import type {
+  AIConfigView,
+  AIPreset,
+  DashboardData,
+  NotifyChannelDef,
+  NotifyConfigView,
+  SectorHotItem,
+} from '../types'
 import { MarkdownBox } from './MarkdownBox'
 
 interface Props {
@@ -38,6 +45,17 @@ export function AICopilotPage({ data }: Props) {
   const [challengeLoading, setChallengeLoading] = useState(false)
   const [challengeOutput, setChallengeOutput] = useState<{ mode: string; content: string } | null>(null)
 
+  // V5 Mobile Webhook Push Config (14:35 Daily Alert)
+  const [notifyConfig, setNotifyConfig] = useState<NotifyConfigView | null>(null)
+  const [notifyChannels, setNotifyChannels] = useState<Record<string, NotifyChannelDef>>({})
+  const [notifyEnabled, setNotifyEnabled] = useState(false)
+  const [notifyChannel, setNotifyChannel] = useState('feishu')
+  const [notifyUrl, setNotifyUrl] = useState('')
+  const [notifyTime, setNotifyTime] = useState('14:35')
+  const [savingNotify, setSavingNotify] = useState(false)
+  const [sendingNotify, setSendingNotify] = useState(false)
+  const [notifyResult, setNotifyResult] = useState<{ ok: boolean; message: string } | null>(null)
+
   useEffect(() => {
     api.getAIConfig().then((res) => {
       setConfig(res.config)
@@ -45,6 +63,13 @@ export function AICopilotPage({ data }: Props) {
       setProvider(res.config.provider || 'deepseek')
       setBaseUrl(res.config.base_url || 'https://api.deepseek.com/v1')
       setModel(res.config.model || 'deepseek-chat')
+    })
+    api.getNotifyConfig().then((res) => {
+      setNotifyConfig(res.config)
+      setNotifyChannels(res.channels)
+      setNotifyEnabled(res.config.enabled)
+      setNotifyChannel(res.config.channel || 'feishu')
+      setNotifyTime(res.config.push_time || '14:35')
     })
   }, [])
 
@@ -88,6 +113,56 @@ export function AICopilotPage({ data }: Props) {
       setTestResult(res)
     } finally {
       setTesting(false)
+    }
+  }
+
+  const handleSaveNotify = async (e: React.FormEvent) => {
+    e.preventDefault()
+    setSavingNotify(true)
+    setNotifyResult(null)
+    try {
+      await api.saveNotifyConfig({
+        enabled: notifyEnabled,
+        channel: notifyChannel,
+        webhook_url: notifyUrl,
+        push_time: notifyTime,
+      })
+      const refreshed = await api.getNotifyConfig()
+      setNotifyConfig(refreshed.config)
+      setNotifyUrl('')
+      setNotifyResult({ ok: true, message: '手机推送设置已保存到本机，交易日到点自动发今日操作单。' })
+    } catch (err) {
+      setNotifyResult({ ok: false, message: `保存失败：${String(err)}` })
+    } finally {
+      setSavingNotify(false)
+    }
+  }
+
+  const handleTestNotify = async () => {
+    setSendingNotify(true)
+    setNotifyResult(null)
+    try {
+      const res = await api.testNotify(notifyConfig?.version)
+      setNotifyResult(res)
+    } catch (err) {
+      setNotifyResult({ ok: false, message: `测试已中止：${String(err)}` })
+      api.getNotifyConfig().then((r) => setNotifyConfig(r.config))
+    } finally {
+      setSendingNotify(false)
+    }
+  }
+
+  const handleSendNow = async () => {
+    setSendingNotify(true)
+    setNotifyResult(null)
+    try {
+      const res = await api.sendNotifyNow(notifyConfig?.version)
+      setNotifyResult(res)
+    } catch (err) {
+      setNotifyResult({ ok: false, message: `推送已中止：${String(err)}` })
+      api.getNotifyConfig().then((r) => setNotifyConfig(r.config))
+    } finally {
+      setSendingNotify(false)
     }
   }
 
@@ -316,8 +391,8 @@ export function AICopilotPage({ data }: Props) {
         </section>
       </div>
 
-      {/* Right 5 cols: Multi-Provider API Configuration */}
-      <div className="lg:col-span-5">
+      {/* Right 5 cols: Multi-Provider API Configuration + V5 Mobile Webhook Push */}
+      <div className="lg:col-span-5 space-y-6">
         <section className="surface-panel p-6 space-y-4">
           <div className="flex items-center justify-between">
             <h2 className="text-base font-semibold m-0 flex items-center gap-2">
@@ -427,6 +502,143 @@ export function AICopilotPage({ data }: Props) {
                 <XCircle size={15} className="shrink-0 mt-0.5" />
               )}
               <span>{testResult.message}</span>
+            </div>
+          )}
+        </section>
+
+        {/* V5: Weekday 14:35 Mobile Webhook Push */}
+        <section className="surface-panel p-6 space-y-4">
+          <div className="flex items-center justify-between">
+            <h2 className="text-base font-semibold m-0 flex items-center gap-2">
+              <BellRing size={16} style={{ color: 'var(--accent)' }} />
+              14:35 手机尾盘定时推送
+            </h2>
+            <span
+              className="text-xs px-2 py-0.5 rounded font-medium"
+              style={{
+                color: notifyConfig?.enabled ? 'var(--accent)' : 'var(--text-muted)',
+                backgroundColor: notifyConfig?.enabled ? 'var(--accent-soft)' : 'var(--bg-subtle)',
+              }}
+            >
+              {notifyConfig?.enabled ? `每日 ${notifyConfig.push_time} 启用` : '未开启'}
+            </span>
+          </div>
+
+          <p className="text-xs m-0 leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
+            解决「电脑看软件、手机支付宝下单」的割裂：绑定飞书 / 企微 / 钉钉 / 微信 Server酱 / Bark，交易日尾盘自动把今日操作单与亏损回本提醒推到手机。
+          </p>
+
+          <form onSubmit={handleSaveNotify} className="space-y-3">
+            <label className="inline-flex items-center gap-2 text-xs font-medium cursor-pointer">
+              <input
+                type="checkbox"
+                checked={notifyEnabled}
+                onChange={(e) => setNotifyEnabled(e.target.checked)}
+              />
+              开启交易日自动推送（桌面端运行期间每日自动触发 1 次）
+            </label>
+
+            <div className="grid grid-cols-2 gap-2.5">
+              <div>
+                <label className="block text-xs mb-1" style={{ color: 'var(--text-muted)' }}>
+                  推送通道
+                </label>
+                <select
+                  value={notifyChannel}
+                  onChange={(e) => setNotifyChannel(e.target.value)}
+                  className="input-field w-full text-sm"
+                >
+                  {Object.entries(notifyChannels).map(([k, v]) => (
+                    <option key={k} value={k}>
+                      {v.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs mb-1" style={{ color: 'var(--text-muted)' }}>
+                  推送时间（交易日）
+                </label>
+                <input
+                  type="time"
+                  value={notifyTime}
+                  onChange={(e) => setNotifyTime(e.target.value)}
+                  className="input-field w-full num text-sm"
+                  required
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs mb-1" style={{ color: 'var(--text-muted)' }}>
+                Webhook 地址 {notifyConfig?.has_webhook ? `（已保存：${notifyConfig.webhook_masked}，留空保持不变）` : ''}
+              </label>
+              <input
+                type="url"
+                value={notifyUrl}
+                onChange={(e) => setNotifyUrl(e.target.value)}
+                placeholder={notifyChannels[notifyChannel]?.hint || 'https://...'}
+                className="input-field w-full text-sm"
+              />
+            </div>
+
+            {(() => {
+              const notifyDirty =
+                notifyUrl.trim() !== '' ||
+                notifyChannel !== (notifyConfig?.channel || 'feishu') ||
+                notifyTime !== (notifyConfig?.push_time || '14:35') ||
+                notifyEnabled !== Boolean(notifyConfig?.enabled)
+              const canSend = Boolean(notifyConfig?.has_webhook) && !notifyDirty && !sendingNotify
+              return (
+                <div className="space-y-2 pt-1">
+                  <div className="text-[11px]" style={{ color: notifyDirty ? 'var(--warn)' : 'var(--text-muted)' }}>
+                    {notifyDirty
+                      ? '检测到未保存修改：请先点击「保存推送配置」后再测试或发送，避免误发旧地址。'
+                      : notifyConfig?.has_webhook
+                        ? `当前接收地址：${notifyConfig.webhook_masked}`
+                        : '尚未保存 Webhook 地址'}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button type="submit" disabled={savingNotify} className="btn-primary px-3.5 py-2 text-xs flex-1">
+                      {savingNotify ? '保存中...' : '保存推送配置'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleTestNotify}
+                      disabled={!canSend}
+                      className="btn-secondary px-3 py-2 text-xs disabled:opacity-50"
+                    >
+                      测试连通
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleSendNow}
+                      disabled={!canSend}
+                      className="btn-secondary px-3 py-2 text-xs inline-flex items-center gap-1 disabled:opacity-50"
+                    >
+                      <Send size={12} />
+                      立刻发操作单
+                    </button>
+                  </div>
+                </div>
+              )
+            })()}
+          </form>
+
+          {notifyResult && (
+            <div
+              className="p-3 rounded-lg text-xs flex items-start gap-2"
+              style={{
+                backgroundColor: notifyResult.ok ? 'var(--accent-soft)' : 'var(--up-soft)',
+                color: notifyResult.ok ? 'var(--accent)' : 'var(--up)',
+              }}
+            >
+              {notifyResult.ok ? (
+                <CheckCircle2 size={15} className="shrink-0 mt-0.5" />
+              ) : (
+                <XCircle size={15} className="shrink-0 mt-0.5" />
+              )}
+              <span>{notifyResult.message}</span>
             </div>
           )}
         </section>

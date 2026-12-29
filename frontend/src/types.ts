@@ -86,6 +86,7 @@ export interface EnrichedHolding {
   cost_amount: number
   current_amount: number
   shares: number
+  cost_nav?: number
   nav_price?: number
   nav_date?: string
   target_weight: number
@@ -180,6 +181,91 @@ export interface SellPlan {
   summary: string
 }
 
+export interface RecoverySimTier {
+  add_amount: number
+  new_cost_nav: number | null
+  new_loss_pct: number
+  new_need_rise_pct: number
+  saved_rise_pct: number
+  post_weight_pct: number
+  breaches_sector_cap: boolean
+}
+
+export interface RecoveryItem {
+  fund_code: string
+  fund_name: string
+  category: string
+  cost_amount: number
+  current_amount: number
+  shares: number
+  cost_nav: number
+  nav_price: number
+  loss_amount: number
+  loss_pct: number
+  need_rise_pct: number
+  temperature: number | null
+  weight_pct: number
+  allow_averaging: boolean
+  strategy_tag: string
+  strategy_tone: string
+  advice: string
+  simulations: RecoverySimTier[]
+}
+
+export interface RecoveryPlan {
+  losing_count: number
+  total_loss_amount: number
+  portfolio_underwater: boolean
+  portfolio_need_rise_pct: number
+  summary: string
+  items: RecoveryItem[]
+}
+
+export interface BacktestStrategy {
+  key: string
+  name: string
+  total_invested: number
+  final_value: number
+  profit: number
+  total_return_pct: number
+  est_annualized_pct: number
+  max_drawdown_pct: number
+  ending_cash: number
+}
+
+export interface BacktestResult {
+  available: boolean
+  reason?: string
+  start_date?: string
+  end_date?: string
+  trading_days?: number
+  monthly_budget?: number
+  stop_profit_pct?: number
+  verdict?: string
+  strategies: BacktestStrategy[]
+  curve: {
+    date: string
+    plain_ret_pct: number
+    temp_ret_pct: number
+    rebal_ret_pct: number
+  }[]
+}
+
+export interface NotifyConfigView {
+  enabled: boolean
+  channel: string
+  push_time: string
+  last_sent_date: string
+  version?: number
+  has_webhook: boolean
+  webhook_masked: string
+}
+
+export interface NotifyChannelDef {
+  label: string
+  hint: string
+}
+
 export interface StressTest {
   weighted_beta?: number
   risk_tolerance_pct?: number
@@ -221,6 +307,7 @@ export interface PlanConfig {
 }
 
 export interface DashboardData {
+  app_version?: string
   summary: {
     total_cost: number
     total_amount: number
@@ -248,6 +335,7 @@ export interface DashboardData {
   today_plan?: TodayPlan
   action_plan: ActionPlan
   sell_plan: SellPlan
+  recovery_plan?: RecoveryPlan
   stress_test: StressTest
   risk_profiles: Record<string, RiskProfileDef>
   correlation: CorrelationData

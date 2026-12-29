@@ -23,6 +23,7 @@ export function OverviewPage({ data, theme, onNavigate, onReload }: Props) {
     today_plan,
     action_plan,
     sell_plan,
+    recovery_plan,
     stress_test,
     risk_profiles,
     plan_config,
@@ -674,6 +675,77 @@ export function OverviewPage({ data, theme, onNavigate, onReload }: Props) {
           )}
         </div>
       </section>
+
+      {/* V5: Losing-Position Scientific Recovery Clinic */}
+      {recovery_plan && recovery_plan.losing_count > 0 && (
+        <section
+          className="surface-panel p-6 space-y-4"
+          style={{ borderLeft: '4px solid var(--warn)' }}
+        >
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <h2 className="text-base font-semibold m-0 flex items-center gap-2">
+                <ShieldCheck size={17} style={{ color: 'var(--warn)' }} />
+                亏损回本诊所（{recovery_plan.losing_count} 只浮亏 · 科学解套不盲目接飞刀）
+              </h2>
+              <p className="text-sm mt-1 mb-0" style={{ color: 'var(--text-secondary)' }}>
+                {recovery_plan.summary}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => onNavigate('plan')}
+              className="btn-secondary px-3.5 py-1.5 text-xs inline-flex items-center gap-1"
+            >
+              去持仓页点「全景」用补仓测算器 <ArrowRight size={12} />
+            </button>
+          </div>
+
+          <div className="space-y-3">
+            {recovery_plan.items.map((item) => {
+              const c = signalToneColors(item.strategy_tone)
+              const sim2k = item.simulations[1] || item.simulations[0]
+              return (
+                <div key={item.fund_code} className="surface-subtle p-4 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-semibold text-sm">{item.fund_name}</span>
+                      <span className="num text-xs" style={{ color: 'var(--text-muted)' }}>
+                        {item.fund_code} · 成本价 {item.cost_nav > 0 ? item.cost_nav : '--'} / 现净值{' '}
+                        {item.nav_price > 0 ? item.nav_price : '--'}
+                      </span>
+                      <span
+                        className="px-2 py-0.5 rounded text-xs font-semibold"
+                        style={{ color: c.fg, backgroundColor: c.bg }}
+                      >
+                        {item.strategy_tag}
+                      </span>
+                    </div>
+                    <div className="num text-xs flex flex-wrap items-center gap-3">
+                      <span style={{ color: 'var(--down)' }}>
+                        浮亏 {fmtMoney(item.loss_amount, true)} ({fmtPct(item.loss_pct)})
+                      </span>
+                      <span>
+                        死拿需涨 <strong style={{ color: 'var(--up)' }}>+{item.need_rise_pct}%</strong> 回本
+                      </span>
+                      {sim2k && (
+                        <span style={{ color: 'var(--text-secondary)' }}>
+                          若补 ¥{sim2k.add_amount.toLocaleString()} → 仅需涨{' '}
+                          <strong>+{sim2k.new_need_rise_pct}%</strong>
+                          {sim2k.breaches_sector_cap ? '（超单行业红线）' : ''}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                  <p className="text-xs m-0 leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
+                    {item.advice}
+                  </p>
+                </div>
+              )
+            })}
+          </div>
+        </section>
+      )}
 
       {/* Visual Analytics Row */}
       <section className="grid grid-cols-1 lg:grid-cols-2 gap-5">

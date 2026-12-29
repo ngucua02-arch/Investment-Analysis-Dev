@@ -1498,3 +1498,400 @@ def apply_template_weights_to_holdings(
         eq = round(100.0 / len(holdings), 1)
         return {h["fund_code"]: eq for h in holdings}
     return {k: round(v / total * 100.0, 1) for k, v in raw_alloc.items()}
+
+
+# ----------------------------------------------------------------------
+# 8. Losing-Position Recovery & Cost-Averaging Clinic (V5)
+# ----------------------------------------------------------------------
+def compute_recovery_plan(
+    enriched_holdings: list[dict[str, Any]],
+    plan_config: dict[str, Any],
+) -> dict[str, Any]:
+    """Compute breakeven rise needed, safe averaging-down simulations, and rational recovery guidance for underwater holdings."""
+    max_sector_w = float(plan_config.get("max_sector_weight_pct", 15.0))
+    total_portfolio = sum(max(0.0, float(h.get("current_amount", 0.0))) for h in enriched_holdings)
+    total_cost_all = sum(max(0.0, float(h.get("cost_amount", 0.0))) for h in enriched_holdings)
+
+    items: list[dict[str, Any]] = []
+    for h in enriched_holdings:
+        cost = float(h.get("cost_amount") or 0.0)
+        curr = float(h.get("current_amount") or 0.0)
+        if cost <= 0 or curr <= 0 or curr >= cost - 0.01:
+            continue
+
+        loss_amt = round(curr - cost, 2)
+        loss_pct = round((curr / cost - 1.0) * 100.0, 2)
+        need_rise_pct = round((cost / curr - 1.0) * 100.0, 2)
+        shares = float(h.get("shares") or 0.0)
+        cost_nav = float(h.get("cost_nav") or 0.0)
+        nav_price = float(h.get("nav_price") or 0.0)
+        if cost_nav <= 0 and shares > 0:
+            cost_nav = round(cost / shares, 4)
+        if nav_price <= 0 and shares > 0:
+            nav_price = round(curr / shares, 4)
+
+        temp = h.get("metrics", {}).get("temperature")
+        weight_pct = float(h.get("weight_pct") or 0.0)
+        is_high_vol = h.get("category") in HIGH_VOLATILITY_CATEGORIES
+
+        # Simulate 3 practical averaging-down tiers
+        sim_tiers: list[dict[str, Any]] = []
+        for add_amt in (1000.0, 2000.0, 5000.0):
+            new_cost = cost + add_amt
+            new_curr = curr + add_amt
+            new_loss_pct = round((new_curr / new_cost - 1.0) * 100.0, 2)
+            new_need_rise = round((new_cost / new_curr - 1.0) * 100.0, 2)
+            new_cost_nav = (
+                round(new_cost / (shares + add_amt / nav_price), 4)
+                if shares > 0 and nav_price > 0
+                else None
+            )
+            post_w = round(new_curr / max(1.0, total_portfolio + add_amt) * 100.0, 1)
+            breaches_cap = is_high_vol and post_w > max_sector_w
+            sim_tiers.append(
+                {
+                    "add_amount": add_amt,
+                    "new_cost_nav": new_cost_nav,
+                    "new_loss_pct": new_loss_pct,
+                    "new_need_rise_pct": new_need_rise,
+                    "saved_rise_pct": round(need_rise_pct - new_need_rise, 2),
+                    "post_weight_pct": post_w,
+                    "breaches_sector_cap": breaches_cap,
+                }
+            )
+
+        # Rational recovery triage — NEVER blindly tell a trapped beginner to average down!
+        if h.get("mapping_status") == "unmapped" or temp is None:
+            tag, tone = "先确认关联ETF再决策", "caution"
+            advice = "该基金尚未绑定对应场内 ETF，无法评估近 3 年水位，建议先点「编辑」关联后再决定是否补仓。"
+            allow_avg = False
+        elif is_high_vol and weight_pct >= max_sector_w:
+            tag, tone = "严禁盲目补仓·逢反弹减重仓", "risk"
+            advice = (
+                f"当前浮亏 {loss_pct:.1f}%（死拿需涨 +{need_rise_pct:.1f}% 回本），但该行业基金占比已达 {weight_pct:.1f}%（超出 {max_sector_w:.0f}% 护栏）。"
+                "此时为了回本硬补仓只会越套越重！建议管住手，等反弹缩亏时先降仓位，用新资金补配国债/黄金/宽基平衡组合。"
+            )
+            allow_avg = False
+        elif temp >= 55.0:
+            tag, tone = "当前水温不低·暂停补仓观望", "caution"
+            advice = (
+                f"虽然浮亏 {loss_pct:.1f}%，但近 3 年水温仍在 {temp}°（未跌进便宜区），说明之前大概率买在了阶段高位。"
+                "先按兵不动，等水温跌破 40° 或再跌 8%–10% 时再考虑小额分批摊薄。"
+            )
+            allow_avg = False
+        elif temp < 40.0:
+            tag, tone = "低位可分批网格补仓", "opportunity"
+            advice = (
+                f"3 年水温已跌至 {temp}° 便宜区且仓位（{weight_pct:.1f}%）可控！死拿需涨 +{need_rise_pct:.1f}% 回本；"
+                "建议把补仓资金分成 3 批，每跌 5%–8% 补一批（同时确保补后不超行业上限），能明显拉低成本加快回本。"
+            )
+            allow_avg = True
+        else:
+            tag, tone = "耐心持有·随定投平滑成本", "good"
+            advice = (
+                f"当前浮亏 {loss_pct:.1f}%（需涨 +{need_rise_pct:.1f}% 回本），3 年水温 {temp}° 处于中性区。"
+                "无需焦虑割肉，也无需急着大额重补，跟着每月正常定投节奏慢慢拉低均价即可。"
+            )
+            allow_avg = True
+
+        items.append(
+            {
+                "fund_code": h["fund_code"],
+                "fund_name": h["fund_name"],
+                "category": h["category"],
+                "cost_amount": round(cost, 2),
+                "current_amount": round(curr, 2),
+                "shares": round(shares, 4),
+                "cost_nav": round(cost_nav, 4),
+                "nav_price": round(nav_price, 4),
+                "loss_amount": loss_amt,
+                "loss_pct": loss_pct,
+                "need_rise_pct": need_rise_pct,
+                "temperature": temp,
+                "weight_pct": weight_pct,
+                "allow_averaging": allow_avg,
+                "strategy_tag": tag,
+                "strategy_tone": tone,
+                "advice": advice,
+                "simulations": sim_tiers,
+            }
+        )
+
+    total_loss_items = round(sum(i["loss_amount"] for i in items), 2)
+    portfolio_underwater = total_portfolio > 0 and total_portfolio < total_cost_all - 0.01
+    portfolio_need_rise = (
+        round((total_cost_all / total_portfolio - 1.0) * 100.0, 2) if portfolio_underwater else 0.0
+    )
+
+    if not items:
+        summary = "当前所有持仓均处于浮盈状态，暂无套牢回本压力，继续严守止盈与定投纪律即可。"
+    elif portfolio_underwater:
+        summary = (
+            f"当前有 {len(items)} 只基金浮亏（合计 {total_loss_items:+,.2f} 元），整体组合距回本还需上涨 +{portfolio_need_rise:.2f}%。"
+            "请按下方每只基金的 3 年水温与仓位红线科学解套，切忌盲目梭哈接飞刀！"
+        )
+    else:
+        summary = (
+            f"整体组合已盈利，但仍有 {len(items)} 只单只基金浮亏（合计 {total_loss_items:+,.2f} 元）；"
+            "下方已为你测算好各自的死拿回本涨幅与分批补仓效果。"
+        )
+
+    return {
+        "losing_count": len(items),
+        "total_loss_amount": total_loss_items,
+        "portfolio_underwater": portfolio_underwater,
+        "portfolio_need_rise_pct": portfolio_need_rise,
+        "summary": summary,
+        "items": sorted(items, key=lambda x: x["loss_amount"]),
+    }
+
+
+# ----------------------------------------------------------------------
+# 9. Historical 3-Year Strategy Backtest Sandbox (Zero Look-Ahead Bias, V5)
+# ----------------------------------------------------------------------
+def compute_strategy_backtest(
+    enriched_holdings: list[dict[str, Any]],
+    histories: dict[str, list[dict[str, Any]]],
+    monthly_budget: float = 3000.0,
+    stop_profit_pct: float = 25.0,
+) -> dict[str, Any]:
+    """Backtest Plain DCA vs 3Y-Temperature Weighted DCA vs Temperature + Staged Take-Profit on the user's real portfolio."""
+    mapped = [
+        h for h in enriched_holdings
+        if h.get("mapping_status") != "unmapped" and h.get("etf_code") and len(histories.get(h["etf_code"], [])) >= 90
+    ]
+    if not mapped:
+        return {
+            "available": False,
+            "reason": "当前持仓缺少足够的历史行情数据（至少需 90 个交易日），请先录入并确认关联场内 ETF。",
+            "strategies": [],
+            "curve": [],
+        }
+
+    # Build aligned date series across mapped holdings
+    price_maps: dict[str, dict[str, float]] = {}
+    for h in mapped:
+        code = h["fund_code"]
+        hist = histories.get(h["etf_code"], [])
+        price_maps[code] = {row["date"]: float(row["close"]) for row in hist if float(row.get("close", 0)) > 0}
+
+    common_dates = sorted(set.intersection(*(set(m.keys()) for m in price_maps.values())))
+    if len(common_dates) < 90:
+        return {
+            "available": False,
+            "reason": f"各持仓重叠的历史交易日仅 {len(common_dates)} 天（不足 90 天），暂无法做跨资产回测。",
+            "strategies": [],
+            "curve": [],
+        }
+
+    # Normalize target weights
+    w_sum = sum(max(0.0, float(h.get("target_weight", 0.0))) for h in mapped)
+    weights = {
+        h["fund_code"]: (float(h.get("target_weight", 0.0)) / w_sum if w_sum > 0 else 1.0 / len(mapped))
+        for h in mapped
+    }
+    is_bond_map = {h["fund_code"]: (h.get("category") == "固收债基") for h in mapped}
+    codes = [h["fund_code"] for h in mapped]
+
+    # Start investing after 60-day warmup window so temperature has valid lookback with ZERO look-ahead bias
+    warmup = 60
+    sim_dates = common_dates[warmup:]
+    if len(sim_dates) < 30:
+        return {
+            "available": False,
+            "reason": "有效回测窗口不足 30 个交易日，暂无法生成对比曲线。",
+            "strategies": [],
+            "curve": [],
+        }
+
+    budget = max(100.0, float(monthly_budget))
+    stop_line = max(5.0, float(stop_profit_pct))
+
+    # State for 3 strategies: plain, temp, rebal (using time-weighted unit NAV for exact max drawdown!)
+    def _init_state() -> dict[str, Any]:
+        return {
+            "shares": {c: 0.0 for c in codes},
+            "cost_by_code": {c: 0.0 for c in codes},
+            "cash": 0.0,
+            "total_contributed": 0.0,
+            "nav_units": 0.0,
+            "unit_nav": 1.0,
+            "peak_nav": 1.0,
+            "max_dd_pct": 0.0,
+            "ret_series": [],
+        }
+
+    st_plain = _init_state()
+    st_temp = _init_state()
+    st_rebal = _init_state()
+
+    def _rolling_temp(code: str, full_idx: int) -> float:
+        window_dates = common_dates[max(0, full_idx - 500) : full_idx + 1]
+        pxs = [price_maps[code][d] for d in window_dates]
+        cur = pxs[-1]
+        pct_rank = sum(1 for p in pxs if p <= cur) / len(pxs) * 100.0
+        ma_win = pxs[-120:] if len(pxs) >= 120 else pxs
+        ma120 = sum(ma_win) / len(ma_win)
+        bias = (cur / ma120 - 1.0) * 100.0 if ma120 > 0 else 0.0
+        bias_score = max(0.0, min(100.0, 50.0 + bias * 2.0))
+        return round(0.7 * pct_rank + 0.3 * bias_score, 1)
+
+    for step_idx, dt in enumerate(sim_dates):
+        full_idx = warmup + step_idx
+        prices_today = {c: price_maps[c][dt] for c in codes}
+
+        # Monthly payday every 21 trading days
+        if step_idx % 21 == 0:
+            # First mark unit_nav to today's open/pre-deposit equity before issuing new nav_units for deposit!
+            for st in (st_plain, st_temp, st_rebal):
+                if st["nav_units"] > 0:
+                    pre_eq = st["cash"] + sum(st["shares"][c] * prices_today[c] for c in codes)
+                    st["unit_nav"] = pre_eq / st["nav_units"]
+                st["nav_units"] += budget / max(1e-6, st["unit_nav"])
+
+            # 1) Plain DCA: blindly invest budget by target weights
+            st_plain["total_contributed"] += budget
+            for c in codes:
+                alloc = budget * weights[c]
+                st_plain["shares"][c] += alloc / prices_today[c]
+                st_plain["cost_by_code"][c] += alloc
+
+            # Compute zero-lookahead historical temperatures today
+            temps_today = {c: _rolling_temp(c, full_idx) for c in codes}
+
+            # 2) & 3) Temp-weighted DCA & Rebal DCA
+            for st, enable_tp in ((st_temp, False), (st_rebal, True)):
+                st["total_contributed"] += budget
+                st["cash"] += budget
+
+                # Optional staged take-profit before allocating new cash
+                if enable_tp:
+                    for c in codes:
+                        if is_bond_map[c]:
+                            continue
+                        val_c = st["shares"][c] * prices_today[c]
+                        cost_c = st["cost_by_code"][c]
+                        if cost_c > 100 and val_c > 0:
+                            prof_pct = (val_c / cost_c - 1.0) * 100.0
+                            if prof_pct >= stop_line and temps_today[c] >= 72.0:
+                                sell_sh = st["shares"][c] * 0.25
+                                st["shares"][c] -= sell_sh
+                                st["cost_by_code"][c] *= 0.75
+                                st["cash"] += sell_sh * prices_today[c]
+
+                # Calculate desired buy per asset using temperature multiplier
+                desired: dict[str, float] = {}
+                for c in codes:
+                    t = temps_today[c]
+                    if is_bond_map[c]:
+                        mult = 1.0
+                    elif t < 35.0:
+                        mult = 1.4
+                    elif t < 68.0:
+                        mult = 1.0
+                    elif t < 78.0:
+                        mult = 0.4
+                    else:
+                        mult = 0.0
+                    desired[c] = budget * weights[c] * mult
+
+                # Deploy extra accumulated cash reserve when cheap opportunities (<35°) appear
+                cheap_codes = [c for c in codes if not is_bond_map[c] and temps_today[c] < 35.0]
+                des_sum = sum(desired.values())
+                if cheap_codes and st["cash"] > des_sum + budget * 0.5:
+                    extra_deploy = min((st["cash"] - des_sum) * 0.35, budget * 0.8)
+                    cheap_w = sum(weights[c] for c in cheap_codes) or 1.0
+                    for c in cheap_codes:
+                        desired[c] += extra_deploy * (weights[c] / cheap_w)
+                    des_sum = sum(desired.values())
+
+                spend_scale = min(1.0, st["cash"] / des_sum) if des_sum > 0 else 0.0
+                for c in codes:
+                    buy_amt = desired[c] * spend_scale
+                    if buy_amt > 0:
+                        st["shares"][c] += buy_amt / prices_today[c]
+                        st["cost_by_code"][c] += buy_amt
+                        st["cash"] -= buy_amt
+
+        # Mark-to-market daily return % & true time-weighted unit-NAV max drawdown (unaffected by new deposits!)
+        for st in (st_plain, st_temp, st_rebal):
+            eq = st["cash"] + sum(st["shares"][c] * prices_today[c] for c in codes)
+            contrib = max(1.0, st["total_contributed"])
+            ret_pct = round((eq / contrib - 1.0) * 100.0, 2)
+            st["ret_series"].append(ret_pct)
+            if st["nav_units"] > 0:
+                st["unit_nav"] = eq / st["nav_units"]
+                if st["unit_nav"] > st["peak_nav"]:
+                    st["peak_nav"] = st["unit_nav"]
+                if st["peak_nav"] > 0:
+                    dd = (st["unit_nav"] / st["peak_nav"] - 1.0) * 100.0
+                    if dd < st["max_dd_pct"]:
+                        st["max_dd_pct"] = dd
+
+    years = max(0.25, len(sim_dates) / 242.0)
+
+    def _summarize(key: str, name: str, st: dict[str, Any]) -> dict[str, Any]:
+        last_px = {c: price_maps[c][sim_dates[-1]] for c in codes}
+        final_val = round(st["cash"] + sum(st["shares"][c] * last_px[c] for c in codes), 2)
+        contrib = round(st["total_contributed"], 2)
+        tot_ret = round((final_val / max(1.0, contrib) - 1.0) * 100.0, 2)
+        # Approximate CAGR on average capital deployed (~half duration for DCA)
+        eff_years = max(0.25, years * 0.55)
+        ann = round(((max(0.01, final_val / max(1.0, contrib))) ** (1.0 / eff_years) - 1.0) * 100.0, 2)
+        return {
+            "key": key,
+            "name": name,
+            "total_invested": contrib,
+            "final_value": final_val,
+            "profit": round(final_val - contrib, 2),
+            "total_return_pct": tot_ret,
+            "est_annualized_pct": ann,
+            "max_drawdown_pct": round(st["max_dd_pct"], 2),
+            "ending_cash": round(st["cash"], 2),
+        }
+
+    s_plain = _summarize("plain_dca", "普通定期定投（不管贵贱）", st_plain)
+    s_temp = _summarize("temp_dca", "复利罗盘 · 3年水温加权定投", st_temp)
+    s_rebal = _summarize("rebal_dca", "水温定投 + 达标分批止盈", st_rebal)
+
+    # Downsample curve cleanly to ~100 points for snappy ECharts
+    stride = max(1, len(sim_dates) // 100)
+    curve = [
+        {
+            "date": sim_dates[i],
+            "plain_ret_pct": st_plain["ret_series"][i],
+            "temp_ret_pct": st_temp["ret_series"][i],
+            "rebal_ret_pct": st_rebal["ret_series"][i],
+        }
+        for i in range(0, len(sim_dates), stride)
+    ]
+    if curve[-1]["date"] != sim_dates[-1]:
+        curve.append(
+            {
+                "date": sim_dates[-1],
+                "plain_ret_pct": st_plain["ret_series"][-1],
+                "temp_ret_pct": st_temp["ret_series"][-1],
+                "rebal_ret_pct": st_rebal["ret_series"][-1],
+            }
+        )
+
+    best_ret = max((s_plain, s_temp, s_rebal), key=lambda x: x["total_return_pct"])
+    best_dd = max((s_plain, s_temp, s_rebal), key=lambda x: x["max_drawdown_pct"])  # least negative
+    verdict = (
+        f"基于你当前 {len(mapped)} 只持仓过去 {len(sim_dates)} 个交易日（{sim_dates[0]} ~ {sim_dates[-1]}）真实行情回测："
+        f"收益最高为「{best_ret['name']}」（累计 {best_ret['total_return_pct']:+.2f}%），"
+        f"回撤控制最稳为「{best_dd['name']}」（最大回撤 {best_dd['max_drawdown_pct']:.2f}%）。"
+        f"与无脑定投相比，水温+止盈纪律在回撤端差值为 {s_rebal['max_drawdown_pct'] - s_plain['max_drawdown_pct']:+.2f}%（正数表示更抗跌）。"
+    )
+
+    return {
+        "available": True,
+        "start_date": sim_dates[0],
+        "end_date": sim_dates[-1],
+        "trading_days": len(sim_dates),
+        "monthly_budget": budget,
+        "stop_profit_pct": stop_line,
+        "verdict": verdict,
+        "strategies": [s_plain, s_temp, s_rebal],
+        "curve": curve,
+    }
